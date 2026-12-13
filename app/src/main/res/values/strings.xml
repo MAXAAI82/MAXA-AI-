@@ -50,12 +50,11 @@
     <string name="admin_bulk_import_button">Import Keys</string>
     <string name="admin_saved_keys_title">Saved API Keys</string>
     <string name="admin_no_keys_saved">No Gemini API keys configured yet. Add one above to activate the AI assistant.</string>
-    <string name="admin_model_label">Default Gemini Model</string>
     <string name="admin_system_prompt_label">Custom System Prompt / AI Persona</string>
     <string name="admin_system_prompt_hint">Define the AI name, tone, personality, and global rules…</string>
-    <string name="admin_save_controls">Save AI Controls</string>
+    <string name="admin_save_controls">Save System Prompt</string>
     <string name="admin_reset_prompt">Reset Default</string>
-    <string name="admin_controls_title">AI Engine &amp; Persona Controls</string>
+    <string name="admin_controls_title">Custom System Prompt</string>
     <string name="admin_rotation_info">Smart Round-Robin rotation with automatic 429 &amp; invalid-key failover is active.</string>
 
     <!-- Image Studio & Vision Attachment -->

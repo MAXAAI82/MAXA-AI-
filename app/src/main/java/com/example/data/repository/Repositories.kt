@@ -49,7 +49,6 @@ interface AdminRepository {
     suspend fun recordKeySuccess(id: String)
     suspend fun recordKeyFailure(id: String, status: ApiKeyStatus, errorMessage: String?)
     suspend fun updateKeyTestStatus(id: String, status: ApiKeyStatus, errorMessage: String?)
-    suspend fun updateSelectedModel(modelId: String)
     suspend fun updateCustomSystemPrompt(prompt: String)
     suspend fun advanceRoundRobinIndex(nextIndex: Int)
 }
@@ -190,10 +189,6 @@ class LocalAdminRepository(
         errorMessage: String?
     ) {
         apiKeyDao.updateTestStatus(id, status.code, errorMessage?.take(160))
-    }
-
-    override suspend fun updateSelectedModel(modelId: String) {
-        settingsStore.updateModel(modelId)
     }
 
     override suspend fun updateCustomSystemPrompt(prompt: String) {

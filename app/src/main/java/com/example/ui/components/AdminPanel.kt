@@ -1,8 +1,6 @@
 package com.example.ui.components
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -40,18 +38,12 @@ import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -64,9 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
@@ -84,15 +74,12 @@ import com.example.R
 import com.example.data.local.AdminSettings
 import com.example.data.local.ApiKeyEntity
 import com.example.model.ApiKeyStatus
-import com.example.model.GeminiModelOption
 import com.example.ui.theme.CyanBright
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElectricBlueBright
-import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianSurface
-import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.SkyHighlight
 import com.example.ui.theme.StatusAmber
 import com.example.ui.theme.StatusEmerald
@@ -265,7 +252,6 @@ fun AdminLoginDialog(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AdminControlCenterScreen(
     isCloudSyncActive: Boolean,
@@ -281,7 +267,7 @@ fun AdminControlCenterScreen(
     onDeleteKey: (String) -> Unit,
     onTestSingleKey: (ApiKeyEntity) -> Unit,
     onTestAllKeys: () -> Unit,
-    onSaveControls: (modelId: String, systemPrompt: String) -> Unit
+    onSaveSystemPrompt: (systemPrompt: String) -> Unit
 ) {
     BackHandler(onBack = onBack)
 
@@ -290,16 +276,11 @@ fun AdminControlCenterScreen(
     var bulkKeysInput by remember { mutableStateOf("") }
     val revealedKeyIds = remember { mutableStateMapOf<String, Boolean>() }
 
-    var modelDropdownExpanded by remember { mutableStateOf(false) }
-    var draftModelId by remember(adminSettings.selectedModel) {
-        mutableStateOf(adminSettings.selectedModel)
-    }
     var draftSystemPrompt by remember(adminSettings.customSystemPrompt) {
         mutableStateOf(adminSettings.customSystemPrompt)
     }
 
     LaunchedEffect(adminSettings) {
-        draftModelId = adminSettings.selectedModel
         draftSystemPrompt = adminSettings.customSystemPrompt
     }
 
@@ -732,7 +713,7 @@ fun AdminControlCenterScreen(
                     }
                 }
 
-                // 3D Glass Card: Admin AI Controls (Model Selector + Custom System Prompt)
+                // 3D Glass Card: Custom System Prompt / AI Persona
                 item {
                     Glass3DCard(
                         cornerRadius = 20.dp,
@@ -748,132 +729,6 @@ fun AdminControlCenterScreen(
                                 style = MaterialTheme.typography.titleMedium,
                                 color = TextPrimary
                             )
-
-                            // 3D Recessed Model Selector Dropdown
-                            val currentModelOption = GeminiModelOption.fromId(draftModelId)
-                            ExposedDropdownMenuBox(
-                                expanded = modelDropdownExpanded,
-                                onExpandedChange = { modelDropdownExpanded = !modelDropdownExpanded },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                val dropdownBorderColor by animateColorAsState(
-                                    targetValue = if (modelDropdownExpanded) CyanBright else SkyHighlight.copy(alpha = 0.35f),
-                                    animationSpec = tween(200),
-                                    label = "model_dropdown_border"
-                                )
-
-                                Column(
-                                    modifier = Modifier
-                                        .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                                        .fillMaxWidth()
-                                        .testTag("admin_model_dropdown"),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.admin_model_label),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (modelDropdownExpanded) CyanBright else TextMuted,
-                                        modifier = Modifier.padding(start = 2.dp)
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(
-                                                Brush.verticalGradient(
-                                                    listOf(Color(0xFF060A13), Color(0xFF0B1323), Color(0xFF10192D))
-                                                )
-                                            )
-                                            .border(
-                                                width = if (modelDropdownExpanded) 1.3.dp else 1.dp,
-                                                brush = Brush.verticalGradient(
-                                                    listOf(
-                                                        dropdownBorderColor,
-                                                        ElectricBlue.copy(alpha = 0.35f),
-                                                        Color(0xFF18253E)
-                                                    )
-                                                ),
-                                                shape = RoundedCornerShape(14.dp)
-                                            )
-                                            .drawWithContent {
-                                                drawContent()
-                                                drawRoundRect(
-                                                    brush = Brush.verticalGradient(
-                                                        colors = listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent),
-                                                        startY = 0f,
-                                                        endY = 10.dp.toPx()
-                                                    ),
-                                                    cornerRadius = CornerRadius(14.dp.toPx(), 14.dp.toPx())
-                                                )
-                                            }
-                                            .padding(horizontal = 14.dp, vertical = 13.dp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = currentModelOption.label,
-                                                    style = MaterialTheme.typography.labelLarge.copy(
-                                                        fontFamily = JetBrainsMonoFontFamily
-                                                    ),
-                                                    color = CyanBright
-                                                )
-                                                Spacer(Modifier.height(2.dp))
-                                                Text(
-                                                    text = currentModelOption.description,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = TextMuted
-                                                )
-                                            }
-                                            Icon(
-                                                imageVector = if (modelDropdownExpanded) {
-                                                    Icons.Rounded.KeyboardArrowUp
-                                                } else {
-                                                    Icons.Rounded.KeyboardArrowDown
-                                                },
-                                                contentDescription = "Select model",
-                                                tint = CyanBright,
-                                                modifier = Modifier.size(22.dp)
-                                            )
-                                        }
-                                    }
-                                }
-
-                                ExposedDropdownMenu(
-                                    expanded = modelDropdownExpanded,
-                                    onDismissRequest = { modelDropdownExpanded = false },
-                                    containerColor = ObsidianSurfaceElevated
-                                ) {
-                                    GeminiModelOption.entries.forEach { option ->
-                                        val isCurrent = option.modelId == draftModelId
-                                        DropdownMenuItem(
-                                            text = {
-                                                Column {
-                                                    Text(
-                                                        text = option.label,
-                                                        style = MaterialTheme.typography.labelLarge.copy(
-                                                            fontFamily = JetBrainsMonoFontFamily
-                                                        ),
-                                                        color = if (isCurrent) CyanBright else TextPrimary
-                                                    )
-                                                    Text(
-                                                        text = option.description,
-                                                        style = MaterialTheme.typography.bodySmall,
-                                                        color = TextMuted
-                                                    )
-                                                }
-                                            },
-                                            onClick = {
-                                                draftModelId = option.modelId
-                                                modelDropdownExpanded = false
-                                            }
-                                        )
-                                    }
-                                }
-                            }
 
                             // 3D Recessed Multi-line Custom System Prompt Editor
                             Glass3DRecessedInput(
@@ -917,7 +772,7 @@ fun AdminControlCenterScreen(
 
                                 Tactile3DPillButton(
                                     onClick = {
-                                        onSaveControls(draftModelId, draftSystemPrompt)
+                                        onSaveSystemPrompt(draftSystemPrompt)
                                     },
                                     style = Glass3DButtonStyle.PrimaryCyan,
                                     cornerRadius = 18.dp,

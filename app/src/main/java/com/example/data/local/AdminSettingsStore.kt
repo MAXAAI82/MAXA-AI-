@@ -7,7 +7,6 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.example.model.GeminiModelOption
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -17,7 +16,6 @@ private val Context.adminSettingsDataStore: DataStore<Preferences> by preference
 )
 
 data class AdminSettings(
-    val selectedModel: String = GeminiModelOption.DEFAULT.modelId,
     val customSystemPrompt: String = DEFAULT_SYSTEM_PROMPT,
     val roundRobinIndex: Int = 0
 ) {
@@ -33,31 +31,21 @@ data class AdminSettings(
 class AdminSettingsStore(private val context: Context) {
 
     private object Keys {
-        val SELECTED_MODEL = stringPreferencesKey("selected_model")
         val CUSTOM_SYSTEM_PROMPT = stringPreferencesKey("custom_system_prompt")
         val ROUND_ROBIN_INDEX = intPreferencesKey("round_robin_index")
     }
 
     val settingsFlow: Flow<AdminSettings> = context.adminSettingsDataStore.data.map { prefs ->
-        val rawModel = prefs[Keys.SELECTED_MODEL] ?: GeminiModelOption.DEFAULT.modelId
-        val validatedModel = GeminiModelOption.fromId(rawModel).modelId
         val storedPrompt = prefs[Keys.CUSTOM_SYSTEM_PROMPT]
             ?.replace("Nexus AI", "MAXA AI", ignoreCase = true)
             ?: AdminSettings.DEFAULT_SYSTEM_PROMPT
         AdminSettings(
-            selectedModel = validatedModel,
             customSystemPrompt = storedPrompt,
             roundRobinIndex = prefs[Keys.ROUND_ROBIN_INDEX] ?: 0
         )
     }
 
     suspend fun getCurrentSettings(): AdminSettings = settingsFlow.first()
-
-    suspend fun updateModel(modelId: String) {
-        context.adminSettingsDataStore.edit { prefs ->
-            prefs[Keys.SELECTED_MODEL] = modelId
-        }
-    }
 
     suspend fun updateSystemPrompt(prompt: String) {
         context.adminSettingsDataStore.edit { prefs ->

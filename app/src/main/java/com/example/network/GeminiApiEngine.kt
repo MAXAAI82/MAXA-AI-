@@ -51,6 +51,14 @@ class GeminiApiEngine(
     private val adminRepository: AdminRepository,
     private val imageManager: ChatImageManager
 ) {
+    companion object {
+        private val AUTO_FALLBACK_MODELS = listOf(
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash"
+        )
+    }
+
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -118,88 +126,113 @@ class GeminiApiEngine(
         for ((attemptOffset, apiKey) in orderedKeys.withIndex()) {
             currentCoroutineContext().ensureActive()
 
-            val encodedModel = URLEncoder.encode(settings.selectedModel, "UTF-8")
             val encodedKey = URLEncoder.encode(apiKey.keyValue.trim(), "UTF-8")
-            val url =
-                "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:streamGenerateContent?alt=sse&key=$encodedKey"
+            var keyFailureStatus: ApiKeyStatus? = null
+            var keyFailureMessage: String? = null
+            var sawRateLimit = false
 
-            val request = Request.Builder()
-                .url(url)
-                .post(requestPayload.toRequestBody(jsonMediaType))
-                .header("Accept", "text/event-stream")
-                .build()
+            for ((modelIdx, modelId) in AUTO_FALLBACK_MODELS.withIndex()) {
+                currentCoroutineContext().ensureActive()
 
-            val call = client.newCall(request)
-            activeCall = call
+                val encodedModel = URLEncoder.encode(modelId, "UTF-8")
+                val url =
+                    "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:streamGenerateContent?alt=sse&key=$encodedKey"
 
-            try {
-                val response = call.execute()
-                response.use { resp ->
-                    if (!resp.isSuccessful) {
-                        val errorBody = resp.body?.string().orEmpty()
-                        val (status, message) = classifyHttpError(resp.code, errorBody)
-                        adminRepository.recordKeyFailure(apiKey.id, status, message)
-                        lastFailureReason = message
-                        return@use
-                    }
+                val request = Request.Builder()
+                    .url(url)
+                    .post(requestPayload.toRequestBody(jsonMediaType))
+                    .header("Accept", "text/event-stream")
+                    .build()
 
-                    val body = resp.body ?: run {
-                        adminRepository.recordKeyFailure(
-                            apiKey.id,
-                            ApiKeyStatus.UNTESTED,
-                            "Empty response stream"
-                        )
-                        return@use
-                    }
+                val call = client.newCall(request)
+                activeCall = call
 
-                    val accumulated = StringBuilder()
-                    val source = body.source()
+                var shouldTryNextModel = false
+                try {
+                    val response = call.execute()
+                    response.use { resp ->
+                        if (!resp.isSuccessful) {
+                            val errorBody = resp.body?.string().orEmpty()
+                            val (status, message) = classifyHttpError(resp.code, errorBody)
+                            if (status == ApiKeyStatus.RATE_LIMITED) sawRateLimit = true
+                            keyFailureStatus = if (sawRateLimit) ApiKeyStatus.RATE_LIMITED else status
+                            keyFailureMessage = message
+                            lastFailureReason = message
 
-                    while (!source.exhausted()) {
-                        currentCoroutineContext().ensureActive()
-                        val line = source.readUtf8Line() ?: break
-                        if (line.startsWith("data:")) {
-                            val jsonStr = line.removePrefix("data:").trim()
-                            if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
-                            val delta = extractTextDelta(jsonStr)
-                            if (!delta.isNullOrEmpty()) {
-                                accumulated.append(delta)
-                                onChunk(accumulated.toString())
+                            if (isModelFallbackEligible(resp.code, errorBody) &&
+                                modelIdx < AUTO_FALLBACK_MODELS.lastIndex
+                            ) {
+                                shouldTryNextModel = true
+                            }
+                            return@use
+                        }
+
+                        val body = resp.body ?: run {
+                            keyFailureStatus = ApiKeyStatus.UNTESTED
+                            keyFailureMessage = "Empty response stream"
+                            lastFailureReason = "Empty response stream."
+                            if (modelIdx < AUTO_FALLBACK_MODELS.lastIndex) {
+                                shouldTryNextModel = true
+                            }
+                            return@use
+                        }
+
+                        val accumulated = StringBuilder()
+                        val source = body.source()
+
+                        while (!source.exhausted()) {
+                            currentCoroutineContext().ensureActive()
+                            val line = source.readUtf8Line() ?: break
+                            if (line.startsWith("data:")) {
+                                val jsonStr = line.removePrefix("data:").trim()
+                                if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
+                                val delta = extractTextDelta(jsonStr)
+                                if (!delta.isNullOrEmpty()) {
+                                    accumulated.append(delta)
+                                    onChunk(accumulated.toString())
+                                }
+                            }
+                        }
+
+                        val finalResult = accumulated.toString()
+                        if (finalResult.isNotBlank()) {
+                            adminRepository.recordKeySuccess(apiKey.id)
+                            val nextIndex = (startIndex + attemptOffset + 1) % total
+                            adminRepository.advanceRoundRobinIndex(nextIndex)
+                            activeCall = null
+                            return@withContext StreamResult.Success(finalResult, apiKey.id)
+                        } else {
+                            keyFailureStatus = ApiKeyStatus.UNTESTED
+                            keyFailureMessage = "Model returned an empty response"
+                            lastFailureReason = "Model returned an empty response."
+                            if (modelIdx < AUTO_FALLBACK_MODELS.lastIndex) {
+                                shouldTryNextModel = true
                             }
                         }
                     }
-
-                    val finalResult = accumulated.toString()
-                    if (finalResult.isNotBlank()) {
-                        adminRepository.recordKeySuccess(apiKey.id)
-                        val nextIndex = (startIndex + attemptOffset + 1) % total
-                        adminRepository.advanceRoundRobinIndex(nextIndex)
+                } catch (ce: CancellationException) {
+                    activeCall = null
+                    throw ce
+                } catch (ioe: IOException) {
+                    if (call.isCanceled()) {
                         activeCall = null
-                        return@withContext StreamResult.Success(finalResult, apiKey.id)
-                    } else {
-                        adminRepository.recordKeyFailure(
-                            apiKey.id,
-                            ApiKeyStatus.UNTESTED,
-                            "Model returned an empty response"
-                        )
-                        lastFailureReason = "Model returned an empty response."
+                        throw CancellationException("Generation stopped by user")
+                    }
+                    val msg = ioe.message ?: "Network error"
+                    keyFailureStatus = ApiKeyStatus.UNTESTED
+                    keyFailureMessage = msg
+                    lastFailureReason = "Network error: $msg"
+                } finally {
+                    if (activeCall === call) {
+                        activeCall = null
                     }
                 }
-            } catch (ce: CancellationException) {
-                activeCall = null
-                throw ce
-            } catch (ioe: IOException) {
-                if (call.isCanceled()) {
-                    activeCall = null
-                    throw CancellationException("Generation stopped by user")
-                }
-                val msg = ioe.message ?: "Network error"
-                adminRepository.recordKeyFailure(apiKey.id, ApiKeyStatus.UNTESTED, msg)
-                lastFailureReason = "Network error: $msg"
-            } finally {
-                if (activeCall === call) {
-                    activeCall = null
-                }
+
+                if (!shouldTryNextModel) break
+            }
+
+            keyFailureStatus?.let { status ->
+                adminRepository.recordKeyFailure(apiKey.id, status, keyFailureMessage)
             }
         }
 
@@ -298,46 +331,69 @@ class GeminiApiEngine(
         for ((attemptOffset, apiKey) in orderedKeys.withIndex()) {
             currentCoroutineContext().ensureActive()
 
-            val encodedModel = URLEncoder.encode(settings.selectedModel, "UTF-8")
             val encodedKey = URLEncoder.encode(apiKey.keyValue.trim(), "UTF-8")
-            val url =
-                "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:generateContent?key=$encodedKey"
+            var keyFailureStatus: ApiKeyStatus? = null
+            var keyFailureMessage: String? = null
+            var sawRateLimit = false
 
-            val request = Request.Builder()
-                .url(url)
-                .post(payload.toRequestBody(jsonMediaType))
-                .build()
+            for ((modelIdx, modelId) in AUTO_FALLBACK_MODELS.withIndex()) {
+                currentCoroutineContext().ensureActive()
 
-            try {
-                client.newCall(request).execute().use { resp ->
-                    val bodyStr = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        val (status, msg) = classifyHttpError(resp.code, bodyStr)
-                        adminRepository.recordKeyFailure(apiKey.id, status, msg)
-                        lastFailureReason = msg
-                        return@use
+                val encodedModel = URLEncoder.encode(modelId, "UTF-8")
+                val url =
+                    "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:generateContent?key=$encodedKey"
+
+                val request = Request.Builder()
+                    .url(url)
+                    .post(payload.toRequestBody(jsonMediaType))
+                    .build()
+
+                var shouldTryNextModel = false
+                try {
+                    client.newCall(request).execute().use { resp ->
+                        val bodyStr = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            val (status, msg) = classifyHttpError(resp.code, bodyStr)
+                            if (status == ApiKeyStatus.RATE_LIMITED) sawRateLimit = true
+                            keyFailureStatus = if (sawRateLimit) ApiKeyStatus.RATE_LIMITED else status
+                            keyFailureMessage = msg
+                            lastFailureReason = msg
+                            if (isModelFallbackEligible(resp.code, bodyStr) &&
+                                modelIdx < AUTO_FALLBACK_MODELS.lastIndex
+                            ) {
+                                shouldTryNextModel = true
+                            }
+                            return@use
+                        }
+                        val reply = extractTextDelta(bodyStr)?.trim().orEmpty()
+                        if (reply.isNotBlank()) {
+                            adminRepository.recordKeySuccess(apiKey.id)
+                            val nextIndex = (startIndex + attemptOffset + 1) % total
+                            adminRepository.advanceRoundRobinIndex(nextIndex)
+                            return@withContext StreamResult.Success(reply, apiKey.id)
+                        } else {
+                            keyFailureStatus = ApiKeyStatus.UNTESTED
+                            keyFailureMessage = "Empty agent response"
+                            lastFailureReason = "Model returned an empty response."
+                            if (modelIdx < AUTO_FALLBACK_MODELS.lastIndex) {
+                                shouldTryNextModel = true
+                            }
+                        }
                     }
-                    val reply = extractTextDelta(bodyStr)?.trim().orEmpty()
-                    if (reply.isNotBlank()) {
-                        adminRepository.recordKeySuccess(apiKey.id)
-                        val nextIndex = (startIndex + attemptOffset + 1) % total
-                        adminRepository.advanceRoundRobinIndex(nextIndex)
-                        return@withContext StreamResult.Success(reply, apiKey.id)
-                    } else {
-                        adminRepository.recordKeyFailure(
-                            apiKey.id,
-                            ApiKeyStatus.UNTESTED,
-                            "Empty agent response"
-                        )
-                        lastFailureReason = "Model returned an empty response."
-                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (ioe: IOException) {
+                    val msg = ioe.message ?: "Network error"
+                    keyFailureStatus = ApiKeyStatus.UNTESTED
+                    keyFailureMessage = msg
+                    lastFailureReason = "Network error: $msg"
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (ioe: IOException) {
-                val msg = ioe.message ?: "Network error"
-                adminRepository.recordKeyFailure(apiKey.id, ApiKeyStatus.UNTESTED, msg)
-                lastFailureReason = "Network error: $msg"
+
+                if (!shouldTryNextModel) break
+            }
+
+            keyFailureStatus?.let { status ->
+                adminRepository.recordKeyFailure(apiKey.id, status, keyFailureMessage)
             }
         }
 
@@ -448,15 +504,12 @@ class GeminiApiEngine(
     }
 
     /**
-     * Tests a single Gemini API key live against the currently selected model.
+     * Tests a single Gemini API key live using the automatic model fallback chain
+     * (`gemini-2.5-flash` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash`) on 429 / 404.
      */
-    suspend fun testApiKey(apiKey: ApiKeyEntity, modelId: String): KeyTestOutcome =
+    suspend fun testApiKey(apiKey: ApiKeyEntity): KeyTestOutcome =
         withContext(Dispatchers.IO) {
-            val encodedModel = URLEncoder.encode(modelId, "UTF-8")
             val encodedKey = URLEncoder.encode(apiKey.keyValue.trim(), "UTF-8")
-            val url =
-                "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:generateContent?key=$encodedKey"
-
             val payload = JSONObject().apply {
                 put(
                     "contents",
@@ -476,28 +529,53 @@ class GeminiApiEngine(
                 )
             }.toString()
 
-            val request = Request.Builder()
-                .url(url)
-                .post(payload.toRequestBody(jsonMediaType))
-                .build()
+            var finalStatus = ApiKeyStatus.UNTESTED
+            var finalMessage: String? = "Connection failed"
+            var sawRateLimit = false
 
-            try {
-                client.newCall(request).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        adminRepository.updateKeyTestStatus(apiKey.id, ApiKeyStatus.WORKING, null)
-                        KeyTestOutcome(apiKey.id, ApiKeyStatus.WORKING, "Verified live")
-                    } else {
-                        val body = resp.body?.string().orEmpty()
-                        val (status, msg) = classifyHttpError(resp.code, body)
-                        adminRepository.updateKeyTestStatus(apiKey.id, status, msg)
-                        KeyTestOutcome(apiKey.id, status, msg)
+            for ((modelIdx, modelId) in AUTO_FALLBACK_MODELS.withIndex()) {
+                currentCoroutineContext().ensureActive()
+
+                val encodedModel = URLEncoder.encode(modelId, "UTF-8")
+                val url =
+                    "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:generateContent?key=$encodedKey"
+
+                val request = Request.Builder()
+                    .url(url)
+                    .post(payload.toRequestBody(jsonMediaType))
+                    .build()
+
+                var shouldTryNextModel = false
+                try {
+                    client.newCall(request).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            adminRepository.updateKeyTestStatus(apiKey.id, ApiKeyStatus.WORKING, null)
+                            return@withContext KeyTestOutcome(apiKey.id, ApiKeyStatus.WORKING, "Verified live")
+                        } else {
+                            val body = resp.body?.string().orEmpty()
+                            val (status, msg) = classifyHttpError(resp.code, body)
+                            if (status == ApiKeyStatus.RATE_LIMITED) sawRateLimit = true
+                            finalStatus = if (sawRateLimit) ApiKeyStatus.RATE_LIMITED else status
+                            finalMessage = msg
+                            if (isModelFallbackEligible(resp.code, body) &&
+                                modelIdx < AUTO_FALLBACK_MODELS.lastIndex
+                            ) {
+                                shouldTryNextModel = true
+                            }
+                        }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    finalStatus = ApiKeyStatus.UNTESTED
+                    finalMessage = e.message ?: "Connection failed"
                 }
-            } catch (e: Exception) {
-                val msg = e.message ?: "Connection failed"
-                adminRepository.updateKeyTestStatus(apiKey.id, ApiKeyStatus.UNTESTED, msg)
-                KeyTestOutcome(apiKey.id, ApiKeyStatus.UNTESTED, msg)
+
+                if (!shouldTryNextModel) break
             }
+
+            adminRepository.updateKeyTestStatus(apiKey.id, finalStatus, finalMessage)
+            KeyTestOutcome(apiKey.id, finalStatus, finalMessage)
         }
 
     private fun buildChatRequestJson(
@@ -671,6 +749,16 @@ class GeminiApiEngine(
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun isModelFallbackEligible(httpCode: Int, errorBody: String): Boolean {
+        if (httpCode == 429 || httpCode == 404) return true
+        val lower = errorBody.lowercase()
+        return lower.contains("resource_exhausted") ||
+            lower.contains("quota") ||
+            lower.contains("rate limit") ||
+            lower.contains("not_found") ||
+            lower.contains("is not found")
     }
 
     private fun classifyHttpError(httpCode: Int, errorBody: String): Pair<ApiKeyStatus, String> {

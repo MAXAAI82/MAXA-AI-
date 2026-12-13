@@ -39,45 +39,6 @@ enum class AssistantMode(
     }
 }
 
-enum class GeminiModelOption(
-    val modelId: String,
-    val label: String,
-    val description: String
-) {
-    GEMINI_OMNI_1_2_FLASH(
-        modelId = "gemini-omni-1.2-flash",
-        label = "gemini-omni-1.2-flash",
-        description = "Default • Fast multimodal & vision powerhouse"
-    ),
-    GEMINI_4_NEON(
-        modelId = "gemini-4-neon",
-        label = "gemini-4-neon",
-        description = "Next-gen reasoning, coding & creativity"
-    ),
-    GEMINI_4_CARBON(
-        modelId = "gemini-4-carbon",
-        label = "gemini-4-carbon",
-        description = "High-precision engineering & deep analysis"
-    ),
-    GEMINI_4_ARGON(
-        modelId = "gemini-4-argon",
-        label = "gemini-4-argon",
-        description = "Balanced performance & rich comprehension"
-    ),
-    GEMINI_3_8_FLASH_LITE(
-        modelId = "gemini-3.8-flash-lite",
-        label = "gemini-3.8-flash-lite",
-        description = "Ultra-lightweight rapid low-latency tier"
-    );
-
-    companion object {
-        val DEFAULT = GEMINI_OMNI_1_2_FLASH
-
-        fun fromId(modelId: String): GeminiModelOption =
-            entries.firstOrNull { it.modelId == modelId } ?: DEFAULT
-    }
-}
-
 enum class ApiKeyStatus(val code: String, val label: String) {
     UNTESTED("UNTESTED", "Untested"),
     WORKING("WORKING", "Working"),

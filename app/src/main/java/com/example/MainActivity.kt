@@ -245,8 +245,8 @@ fun NexusAiRoot() {
                         onDeleteKey = { authAdminVm.deleteApiKey(it) },
                         onTestSingleKey = { authAdminVm.testSingleApiKey(it) },
                         onTestAllKeys = { authAdminVm.testAllApiKeys() },
-                        onSaveControls = { modelId, prompt ->
-                            authAdminVm.updateAdminControls(modelId, prompt)
+                        onSaveSystemPrompt = { prompt ->
+                            authAdminVm.updateSystemPrompt(prompt)
                         }
                     )
                 }
@@ -511,8 +511,8 @@ fun NexusAiApp(
                 onDeleteKey = { viewModel.deleteApiKey(it) },
                 onTestSingleKey = { viewModel.testSingleApiKey(it) },
                 onTestAllKeys = { viewModel.testAllApiKeys() },
-                onSaveControls = { modelId, prompt ->
-                    viewModel.updateAdminControls(modelId, prompt)
+                onSaveSystemPrompt = { prompt ->
+                    viewModel.updateSystemPrompt(prompt)
                 }
             )
         }

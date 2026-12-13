@@ -6,7 +6,6 @@ import com.example.data.local.ApiKeyEntity
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.ChatSessionEntity
 import com.example.model.ApiKeyStatus
-import com.example.model.GeminiModelOption
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.IgnoreExtraProperties
@@ -152,21 +151,17 @@ object RemoteApiKeyMapper {
     fun parseSettings(data: Map<String, Any>?): Pair<AdminSettings, List<ApiKeyEntity>> {
         if (data == null) {
             return AdminSettings(
-                selectedModel = GeminiModelOption.DEFAULT.modelId,
                 customSystemPrompt = AdminSettings.DEFAULT_SYSTEM_PROMPT
             ) to emptyList()
         }
-        val selectedModel = (data["selectedModel"] as? String)
-            ?.takeIf { it.isNotBlank() }
-            ?: GeminiModelOption.DEFAULT.modelId
         val customSystemPrompt = (data["customSystemPrompt"] as? String)
+            ?.replace("Nexus AI", "MAXA AI", ignoreCase = true)
             ?: AdminSettings.DEFAULT_SYSTEM_PROMPT
         val rawKeys = data["apiKeys"] as? List<*> ?: emptyList<Any>()
         val parsedKeys = rawKeys.mapNotNull { item ->
             (item as? Map<*, *>)?.let { fromMap(it) }
         }
         return AdminSettings(
-            selectedModel = selectedModel,
             customSystemPrompt = customSystemPrompt
         ) to parsedKeys
     }

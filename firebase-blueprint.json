@@ -2,10 +2,9 @@
   "entities": {
     "AiSettingsConfig": {
       "title": "AI Settings Config",
-      "description": "Live cloud admin configuration for Gemini model selection, custom system prompt, and rotating Gemini API keys.",
+      "description": "Live cloud admin configuration for custom system prompt and rotating Gemini API keys.",
       "type": "object",
       "properties": {
-        "selectedModel": { "type": "string" },
         "customSystemPrompt": { "type": "string" },
         "apiKeys": {
           "type": "array",
@@ -29,7 +28,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["selectedModel", "customSystemPrompt", "apiKeys", "updatedBy", "createdAt", "updatedAt"]
+      "required": ["customSystemPrompt", "apiKeys", "updatedBy", "createdAt", "updatedAt"]
     },
     "AdminMember": {
       "title": "Admin Member",

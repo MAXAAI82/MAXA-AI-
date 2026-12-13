@@ -61,14 +61,12 @@ service cloud.firestore {
     // -----------------------------------------------------------------------
     function isValidAiSettingsBase(data) {
       return data.keys().hasOnly([
-          'selectedModel', 'customSystemPrompt', 'apiKeys', 'updatedBy', 'createdAt', 'updatedAt'
+          'customSystemPrompt', 'apiKeys', 'updatedBy', 'createdAt', 'updatedAt', 'selectedModel'
         ])
         && data.keys().hasAll([
-          'selectedModel', 'customSystemPrompt', 'apiKeys', 'updatedBy', 'createdAt', 'updatedAt'
+          'customSystemPrompt', 'apiKeys', 'updatedBy', 'createdAt', 'updatedAt'
         ])
-        && data.selectedModel is string
-        && data.selectedModel.size() >= 1
-        && data.selectedModel.size() <= 100
+        && isValidOptionalString(data, 'selectedModel', 100)
         && data.customSystemPrompt is string
         && data.customSystemPrompt.size() <= 4000
         && data.apiKeys is list
@@ -87,7 +85,7 @@ service cloud.firestore {
       return isValidAiSettingsBase(data)
         && data.createdAt == prev.createdAt
         && data.diff(prev).affectedKeys().hasOnly([
-          'selectedModel', 'customSystemPrompt', 'apiKeys', 'updatedBy', 'updatedAt'
+          'customSystemPrompt', 'apiKeys', 'updatedBy', 'updatedAt', 'selectedModel'
         ]);
     }
 

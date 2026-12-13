@@ -54,7 +54,6 @@ describe("Nexus AI Firestore Security Rules", () => {
       await assertFails(ref.get());
       await assertFails(
         ref.set({
-          selectedModel: "gemini-omni-1.2-flash",
           customSystemPrompt: "Be helpful.",
           apiKeys: [],
           updatedBy: "anon",
@@ -71,7 +70,7 @@ describe("Nexus AI Firestore Security Rules", () => {
       );
     });
 
-    test("allows verified bootstrap admin to create and update app_config/ai_settings", async () => {
+    test("allows verified bootstrap admin to create and update model-free app_config/ai_settings", async () => {
       const adminDb = testEnv
         .authenticatedContext("admin-uid", {
           email: ADMIN_EMAIL,
@@ -83,8 +82,7 @@ describe("Nexus AI Firestore Security Rules", () => {
 
       await assertSucceeds(
         ref.set({
-          selectedModel: "gemini-omni-1.2-flash",
-          customSystemPrompt: "You are Nexus AI.",
+          customSystemPrompt: "You are MAXA AI.",
           apiKeys: [
             {
               id: "k1",
@@ -105,7 +103,8 @@ describe("Nexus AI Firestore Security Rules", () => {
 
       await assertSucceeds(
         ref.update({
-          selectedModel: "gemini-4-neon",
+          customSystemPrompt: "You are MAXA AI, updated.",
+          apiKeys: [],
           updatedBy: "admin-uid",
           updatedAt: pastDate(1000),
         })
@@ -141,7 +140,6 @@ describe("Nexus AI Firestore Security Rules", () => {
       // Direct write to app_config/ai_settings BEFORE enrolling fails
       await assertFails(
         userDb.doc("app_config/ai_settings").set({
-          selectedModel: "gemini-omni-1.2-flash",
           customSystemPrompt: "Before unlock",
           apiKeys: [],
           updatedBy: "operator-1",
@@ -163,7 +161,6 @@ describe("Nexus AI Firestore Security Rules", () => {
       const created = pastDate(4000);
       await assertSucceeds(
         userDb.doc("app_config/ai_settings").set({
-          selectedModel: "gemini-omni-1.2-flash",
           customSystemPrompt: "Published by unlocked Admin",
           apiKeys: [],
           updatedBy: "operator-1",
@@ -189,7 +186,6 @@ describe("Nexus AI Firestore Security Rules", () => {
 
       await assertFails(
         spoofedAdminDb.doc("app_config/ai_settings").set({
-          selectedModel: "gemini-omni-1.2-flash",
           customSystemPrompt: "Spoof",
           apiKeys: [],
           updatedBy: "spoof-uid",
@@ -200,7 +196,6 @@ describe("Nexus AI Firestore Security Rules", () => {
 
       await assertFails(
         regularUserDb.doc("app_config/ai_settings").set({
-          selectedModel: "gemini-omni-1.2-flash",
           customSystemPrompt: "Hacked",
           apiKeys: [],
           updatedBy: "user-1",
@@ -210,11 +205,11 @@ describe("Nexus AI Firestore Security Rules", () => {
       );
     });
 
-    test("allows signed-in users to get app_config/ai_settings but denies listing collection", async () => {
+    test("allows signed-in users to get app_config/ai_settings and admin to update legacy doc with selectedModel", async () => {
       await testEnv.withSecurityRulesDisabled(async (ctx) => {
         await ctx.firestore().doc("app_config/ai_settings").set({
-          selectedModel: "gemini-omni-1.2-flash",
-          customSystemPrompt: "You are Nexus AI.",
+          selectedModel: "legacy-model",
+          customSystemPrompt: "You are MAXA AI.",
           apiKeys: [],
           updatedBy: "admin-uid",
           createdAt: pastDate(5000),
@@ -225,6 +220,21 @@ describe("Nexus AI Firestore Security Rules", () => {
       const userDb = testEnv.authenticatedContext("user-1").firestore();
       await assertSucceeds(userDb.doc("app_config/ai_settings").get());
       await assertFails(userDb.collection("app_config").get());
+
+      const adminDb = testEnv
+        .authenticatedContext("admin-uid", {
+          email: ADMIN_EMAIL,
+          email_verified: true,
+        })
+        .firestore();
+      await assertSucceeds(
+        adminDb.doc("app_config/ai_settings").update({
+          customSystemPrompt: "Updated without selectedModel",
+          apiKeys: [],
+          updatedBy: "admin-uid",
+          updatedAt: pastDate(1000),
+        })
+      );
     });
 
     test("rejects shadow/ghost fields and future timestamps on app_config/ai_settings", async () => {
@@ -239,7 +249,6 @@ describe("Nexus AI Firestore Security Rules", () => {
       // Ghost field
       await assertFails(
         ref.set({
-          selectedModel: "gemini-omni-1.2-flash",
           customSystemPrompt: "Test",
           apiKeys: [],
           updatedBy: "admin-uid",
@@ -253,7 +262,6 @@ describe("Nexus AI Firestore Security Rules", () => {
       const futureTs = new Date(Date.now() + 3600_000);
       await assertFails(
         ref.set({
-          selectedModel: "gemini-omni-1.2-flash",
           customSystemPrompt: "Test",
           apiKeys: [],
           updatedBy: "admin-uid",

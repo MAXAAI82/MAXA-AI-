@@ -1058,8 +1058,7 @@ class MainViewModel(
         viewModelScope.launch {
             _testingKeyIds.value = _testingKeyIds.value + apiKey.id
             try {
-                val modelId = adminSettings.value.selectedModel
-                val outcome = geminiEngine.testApiKey(apiKey, modelId)
+                val outcome = geminiEngine.testApiKey(apiKey)
                 _snackbarMessage.value = "${apiKey.maskedKey()}: ${outcome.status.label}"
             } finally {
                 _testingKeyIds.value = _testingKeyIds.value - apiKey.id
@@ -1078,10 +1077,9 @@ class MainViewModel(
             _isTestingAllKeys.value = true
             _testingKeyIds.value = allKeys.map { it.id }.toSet()
             try {
-                val modelId = adminSettings.value.selectedModel
                 val outcomes = allKeys.map { key ->
                     async {
-                        val res = geminiEngine.testApiKey(key, modelId)
+                        val res = geminiEngine.testApiKey(key)
                         _testingKeyIds.value = _testingKeyIds.value - key.id
                         res
                     }
@@ -1099,15 +1097,14 @@ class MainViewModel(
         }
     }
 
-    fun updateAdminControls(modelId: String, systemPrompt: String) {
+    fun updateSystemPrompt(systemPrompt: String) {
         viewModelScope.launch {
-            adminRepository.updateSelectedModel(modelId)
             adminRepository.updateCustomSystemPrompt(systemPrompt.trim())
             if (firestoreAdminRepo?.lastCloudSyncError?.value != null) return@launch
             _snackbarMessage.value = if (isCloudSyncActive) {
-                "AI controls synced to Cloud Firestore ($modelId)."
+                "System prompt synced to Cloud Firestore."
             } else {
-                "AI controls saved ($modelId)."
+                "System prompt saved."
             }
         }
     }

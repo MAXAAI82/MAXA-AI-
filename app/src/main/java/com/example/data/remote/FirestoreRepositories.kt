@@ -548,12 +548,6 @@ class FirestoreAdminRepository(
         writeCloudConfig(cachedSettings, updatedKeys, silentPermissionFailure = true)
     }
 
-    override suspend fun updateSelectedModel(modelId: String) {
-        refreshCloudSnapshotIfNeeded()
-        val nextSettings = cachedSettings.copy(selectedModel = modelId)
-        writeCloudConfig(nextSettings, cachedKeys)
-    }
-
     override suspend fun updateCustomSystemPrompt(prompt: String) {
         refreshCloudSnapshotIfNeeded()
         val nextSettings = cachedSettings.copy(customSystemPrompt = prompt.take(4000))
@@ -599,7 +593,6 @@ class FirestoreAdminRepository(
         return try {
             if (existingCreated == null) {
                 val createPayload = mapOf(
-                    "selectedModel" to settings.selectedModel.take(100),
                     "customSystemPrompt" to settings.customSystemPrompt.take(4000),
                     "apiKeys" to serializedKeys,
                     "updatedBy" to userId,
@@ -609,7 +602,6 @@ class FirestoreAdminRepository(
                 configRef.set(createPayload).await()
             } else {
                 val updatePayload = mapOf(
-                    "selectedModel" to settings.selectedModel.take(100),
                     "customSystemPrompt" to settings.customSystemPrompt.take(4000),
                     "apiKeys" to serializedKeys,
                     "updatedBy" to userId,
