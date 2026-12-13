@@ -8,6 +8,7 @@ import com.example.agent.AgentAction
 import com.example.agent.AgentStateHub
 import com.example.agent.NexusAccessibilityService
 import com.example.agent.ScreenCaptureManager
+import com.example.agent.VoiceAgentService
 import com.example.agent.VoiceCommandRouter
 import com.example.data.local.AdminSettings
 import com.example.data.local.AdminSettingsStore
@@ -123,6 +124,7 @@ class MainViewModel(
     val streamingText: StateFlow<String> = _streamingText.asStateFlow()
 
     private var generationJob: Job? = null
+    private var generationStartedAtMs: Long = 0L
 
     // Live Voice Mode (Two-Way Hands-Free Human-Like Conversation)
     private val _isLiveVoiceMode = MutableStateFlow(false)
@@ -283,9 +285,9 @@ class MainViewModel(
 
     // --- Live Voice Mode (Continuous Two-Way Hands-Free Voice AI) ---
 
-    fun enterLiveVoiceMode() {
+    fun enterLiveVoiceMode(languageTag: String = com.example.voice.VoiceInputLanguage.HINGLISH.bcp47Tag) {
         if (_isLiveVoiceMode.value) return
-        stopGenerating()
+        stopGenerating(userInitiated = false)
         ttsManager.stop()
         liveRelistenJob?.cancel()
         _isLiveVoiceMode.value = true
@@ -293,17 +295,21 @@ class MainViewModel(
         _liveAiSubtitle.value = ""
         _liveVoiceState.value = OrbVoiceState.LISTENING
         _liveListenEpoch.value = _liveListenEpoch.value + 1L
+        // Keep persistent Foreground Service + floating 3D orb armed for seamless app switching
+        VoiceAgentService.prepareLiveCall(getApplication(), languageTag)
     }
 
     fun exitLiveVoiceMode() {
+        if (!_isLiveVoiceMode.value) return
         liveRelistenJob?.cancel()
         liveRelistenJob = null
-        stopGenerating()
+        stopGenerating(userInitiated = false)
         ttsManager.stop()
         _isLiveVoiceMode.value = false
         _liveVoiceState.value = OrbVoiceState.IDLE
         _liveUserTranscript.value = ""
         _liveAiSubtitle.value = ""
+        VoiceAgentService.endLiveCall(getApplication())
     }
 
     fun interruptLiveVoiceSpeaking() {
@@ -433,8 +439,14 @@ class MainViewModel(
                 when (result) {
                     is StreamResult.Success -> {
                         val parsed = VoiceCommandRouter.parseReply(result.fullText)
-                        val actionFeedback = executeParsedJarvisActions(parsed.actions)
-                        executedMediaLaunch = parsed.actions.any { it is AgentAction.PlayYouTube }
+                        val actionsToRun = if (parsed.actions.isEmpty()) {
+                            listOfNotNull(VoiceCommandRouter.detectDirectYouTubePlayIntent(spoken))
+                        } else {
+                            parsed.actions
+                        }
+                        val actionFeedback = executeParsedJarvisActions(actionsToRun)
+                        executedMediaLaunch = actionsToRun.any { it is AgentAction.PlayYouTube } &&
+                            NexusAccessibilityService.instance != null
                         finalReplyText = parsed.spokenText.ifBlank { actionFeedback.ifBlank { "Done." } }
                         chatRepository.updateMessage(
                             messageId = aiMsg.id,
@@ -504,9 +516,18 @@ class MainViewModel(
         var lastSummary = ""
         for (action in actions) {
             if (action is AgentAction.ReadScreen) continue
-            val outcome = VoiceCommandRouter.executeAction(appCtx, action)
+            val outcome = VoiceCommandRouter.executeAction(
+                context = appCtx,
+                action = action,
+                requireAccessibilityForYouTubeAutoPlay = true
+            )
             lastSummary = outcome.summary
-            if (outcome.summary.isNotBlank()) {
+            if (outcome.needsAccessibility) {
+                AgentStateHub.requestAccessibilityPrompt(
+                    reason = outcome.summary,
+                    pendingYouTubeQuery = outcome.pendingYouTubeQuery
+                )
+            } else if (outcome.summary.isNotBlank()) {
                 _snackbarMessage.value = outcome.summary
             }
         }
@@ -547,13 +568,15 @@ class MainViewModel(
     // --- Chat & Sidebar Actions ---
 
     fun startNewChat() {
-        exitLiveVoiceMode()
+        if (_isLiveVoiceMode.value) exitLiveVoiceMode()
+        stopGenerating(userInitiated = false)
         _activeSessionId.value = null
         _pendingImageUri.value = null
     }
 
     fun selectSession(session: ChatSessionEntity) {
-        exitLiveVoiceMode()
+        if (_isLiveVoiceMode.value) exitLiveVoiceMode()
+        stopGenerating(userInitiated = false)
         _activeSessionId.value = session.id
         _pendingImageUri.value = null
     }
@@ -566,7 +589,7 @@ class MainViewModel(
 
     fun deleteSession(sessionId: String) {
         if (_activeSessionId.value == sessionId) {
-            stopGenerating()
+            stopGenerating(userInitiated = false)
             _activeSessionId.value = null
         }
         viewModelScope.launch {
@@ -575,7 +598,7 @@ class MainViewModel(
     }
 
     fun clearCurrentChat() {
-        stopGenerating()
+        stopGenerating(userInitiated = false)
         ttsManager.stop()
         val sessionId = _activeSessionId.value ?: return
         viewModelScope.launch {
@@ -621,6 +644,7 @@ class MainViewModel(
             )
             chatRepository.addMessage(aiMsg)
 
+            generationStartedAtMs = System.currentTimeMillis()
             _isGenerating.value = true
             _isGeneratingImage.value = shouldGenerateImage
             _streamingMessageId.value = aiMsg.id
@@ -639,7 +663,7 @@ class MainViewModel(
                     ) {
                         is ImageGenResult.Success -> {
                             val caption = imgResult.caption.ifBlank {
-                                "Generated with **${AssistantMode.IMAGE_GENERATION_MODEL_ID}**."
+                                "Generated by **MAXA AI Image Studio**."
                             }
                             chatRepository.updateMessageWithImage(
                                 messageId = aiMsg.id,
@@ -791,6 +815,7 @@ class MainViewModel(
             )
             chatRepository.addMessage(aiMsg)
 
+            generationStartedAtMs = System.currentTimeMillis()
             _isGenerating.value = true
             _isGeneratingImage.value = shouldGenerateImage
             _streamingMessageId.value = aiMsg.id
@@ -809,7 +834,7 @@ class MainViewModel(
                     ) {
                         is ImageGenResult.Success -> {
                             val caption = imgResult.caption.ifBlank {
-                                "Generated with **${AssistantMode.IMAGE_GENERATION_MODEL_ID}**."
+                                "Generated by **MAXA AI Image Studio**."
                             }
                             chatRepository.updateMessageWithImage(
                                 messageId = aiMsg.id,
@@ -868,7 +893,12 @@ class MainViewModel(
                     when (result) {
                         is StreamResult.Success -> {
                             val parsed = VoiceCommandRouter.parseReply(result.fullText)
-                            val actionNote = executeParsedJarvisActions(parsed.actions)
+                            val actionsToRun = if (parsed.actions.isEmpty()) {
+                                listOfNotNull(VoiceCommandRouter.detectDirectYouTubePlayIntent(promptText))
+                            } else {
+                                parsed.actions
+                            }
+                            val actionNote = executeParsedJarvisActions(actionsToRun)
                             val cleanFinal = parsed.spokenText.ifBlank { actionNote.ifBlank { "Done." } }
                             chatRepository.updateMessage(
                                 messageId = aiMsg.id,
@@ -918,25 +948,28 @@ class MainViewModel(
         }
     }
 
-    fun stopGenerating() {
-        if (_isGenerating.value) {
-            geminiEngine.cancelActiveStream()
-            generationJob?.cancel()
-            generationJob = null
+    fun stopGenerating(userInitiated: Boolean = true) {
+        if (!_isGenerating.value) return
+        // Prevent accidental double-tap on Send from immediately cancelling generation
+        if (userInitiated && System.currentTimeMillis() - generationStartedAtMs < 650L) {
+            return
         }
+        geminiEngine.cancelActiveStream()
+        generationJob?.cancel()
+        generationJob = null
     }
 
     /**
-     * Automatically detects when a user prompt is asking Nexus AI to generate, draw,
-     * design, or creatively edit an image (in English or Hinglish) so the unified chat
-     * seamlessly routes image requests to gemini-nano-banana-3 without manual mode switching.
+     * Automatically detects when a user prompt is asking MAXA AI to generate, draw,
+     * design, or creatively edit an image/logo/poster (in English, Hindi, or Hinglish)
+     * so the unified chat seamlessly routes it to live Gemini / Imagen endpoints.
      */
     private fun isImageGenerationIntent(prompt: String, hasAttachedImage: Boolean): Boolean {
         val lower = prompt.trim().lowercase()
         if (lower.isEmpty()) return false
 
         // Explicit slash commands
-        if (lower.startsWith("/imagine ") || lower.startsWith("/image ") || lower.startsWith("/draw ")) {
+        if (lower.startsWith("/imagine ") || lower.startsWith("/image ") || lower.startsWith("/draw ") || lower.startsWith("/logo ")) {
             return true
         }
 
@@ -950,17 +983,26 @@ class MainViewModel(
 
         // Direct English generation verbs + visual asset nouns
         val englishImageGen = Regex(
-            "\\b(generate|create|draw|design|render|paint|sketch|illustrate|make)\\s+(me\\s+)?(a|an|some|the|this)?\\s*([a-z0-9-]+\\s+){0,4}(image|picture|photo|pic|artwork|art|logo|thumbnail|wallpaper|poster|banner|avatar|icon|illustration|portrait|mascot|drawing|painting|graphic)\\b"
+            "\\b(generate|create|draw|design|render|paint|sketch|illustrate|make)\\s+(me\\s+)?(a|an|some|the|this)?\\s*([a-z0-9-]+\\s+){0,5}(image|picture|photo|pic|artwork|art|logo|thumbnail|wallpaper|poster|banner|avatar|icon|illustration|portrait|mascot|drawing|painting|graphic|emblem|flyer|sticker)\\b"
         )
         if (englishImageGen.containsMatchIn(lower)) {
             return true
         }
 
-        // Hinglish / Hindi image generation requests (e.g., "gaming logo banao", "photo generate karo")
+        // Hinglish / Hindi image & logo generation requests
+        // e.g., "logo bana kar do", "ek gaming logo banakar do", "poster bana do", "photo generate karo"
         val hinglishImageGen = Regex(
-            "\\b(image|photo|picture|pic|logo|thumbnail|wallpaper|poster|banner|art|avatar|drawing)\\s+(banao|bana\\s*do|bana\\s*de|generate\\s*karo|create\\s*karo|draw\\s*karo|design\\s*karo)\\b"
+            "\\b(image|photo|picture|pic|logo|thumbnail|wallpaper|poster|banner|art|artwork|avatar|icon|drawing|painting|sticker|emblem|tasveer|chitra|dp)\\b.{0,32}\\b(banao|bana\\s*do|bana\\s*de|bana\\s*kar\\s*do|banakar\\s*do|bana\\s*ke\\s*do|banake\\s*do|bana\\s*kar\\s*de|banakar\\s*de|generate\\s*karo|generate\\s*kar\\s*do|create\\s*karo|create\\s*kar\\s*do|draw\\s*karo|design\\s*karo|design\\s*kar\\s*do|taiyar\\s*karo|nikal\\s*do|chahiye)\\b"
         )
         if (hinglishImageGen.containsMatchIn(lower)) {
+            return true
+        }
+
+        // Reverse Hinglish word order: "bana do ek gaming logo", "banao ek poster"
+        val reverseHinglishGen = Regex(
+            "\\b(banao|bana\\s*do|bana\\s*kar\\s*do|banakar\\s*do|bana\\s*ke\\s*do|design\\s*karo|generate\\s*karo)\\b.{0,28}\\b(image|photo|picture|pic|logo|thumbnail|wallpaper|poster|banner|art|avatar|icon|drawing|painting|emblem)\\b"
+        )
+        if (reverseHinglishGen.containsMatchIn(lower)) {
             return true
         }
 
@@ -979,7 +1021,7 @@ class MainViewModel(
 
     private fun stripImageCommandPrefix(prompt: String): String {
         return prompt.trim()
-            .replace(Regex("^/(imagine|image|draw)\\s+", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^/(imagine|image|draw|logo)\\s+", RegexOption.IGNORE_CASE), "")
             .ifBlank { prompt.trim() }
     }
 

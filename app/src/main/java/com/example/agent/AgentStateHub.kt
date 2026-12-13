@@ -17,6 +17,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+data class AccessibilityPromptRequest(
+    val reason: String,
+    val pendingYouTubeQuery: String? = null
+)
+
 /**
  * Process-wide reactive bridge between [VoiceAgentService], [NexusAccessibilityService],
  * [ScreenCaptureManager], [MainViewModel], and the Compose UI.
@@ -28,6 +33,9 @@ object AgentStateHub {
 
     private val _isOverlayVisible = MutableStateFlow(false)
     val isOverlayVisible: StateFlow<Boolean> = _isOverlayVisible.asStateFlow()
+
+    private val _isContinuousCallActive = MutableStateFlow(false)
+    val isContinuousCallActive: StateFlow<Boolean> = _isContinuousCallActive.asStateFlow()
 
     private val _isScreenVisionReady = MutableStateFlow(false)
     val isScreenVisionReady: StateFlow<Boolean> = _isScreenVisionReady.asStateFlow()
@@ -46,6 +54,9 @@ object AgentStateHub {
 
     private val _lastSpokenReply = MutableStateFlow("")
     val lastSpokenReply: StateFlow<String> = _lastSpokenReply.asStateFlow()
+
+    private val _accessibilityPrompt = MutableStateFlow<AccessibilityPromptRequest?>(null)
+    val accessibilityPrompt: StateFlow<AccessibilityPromptRequest?> = _accessibilityPrompt.asStateFlow()
 
     @Volatile
     private var sharedAdminRepository: AdminRepository? = null
@@ -69,6 +80,7 @@ object AgentStateHub {
         _isServiceRunning.value = running
         if (!running) {
             _isOverlayVisible.value = false
+            _isContinuousCallActive.value = false
             _agentVoiceState.value = OrbVoiceState.IDLE
         }
     }
@@ -77,12 +89,19 @@ object AgentStateHub {
         _isOverlayVisible.value = visible
     }
 
+    fun setContinuousCallActive(active: Boolean) {
+        _isContinuousCallActive.value = active
+    }
+
     fun setScreenVisionReady(ready: Boolean) {
         _isScreenVisionReady.value = ready
     }
 
     fun setAccessibilityConnected(connected: Boolean) {
         _isAccessibilityConnected.value = connected
+        if (connected) {
+            // If user just enabled Accessibility while a prompt was showing, keep pending query ready
+        }
     }
 
     fun setAgentVoiceState(state: OrbVoiceState) {
@@ -99,6 +118,17 @@ object AgentStateHub {
 
     fun updateLastSpokenReply(reply: String) {
         _lastSpokenReply.value = reply
+    }
+
+    fun requestAccessibilityPrompt(reason: String, pendingYouTubeQuery: String? = null) {
+        _accessibilityPrompt.value = AccessibilityPromptRequest(
+            reason = reason,
+            pendingYouTubeQuery = pendingYouTubeQuery
+        )
+    }
+
+    fun dismissAccessibilityPrompt() {
+        _accessibilityPrompt.value = null
     }
 
     fun canDrawOverlays(context: Context): Boolean {

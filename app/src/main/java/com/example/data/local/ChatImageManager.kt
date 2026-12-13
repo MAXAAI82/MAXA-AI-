@@ -71,7 +71,7 @@ class ChatImageManager(private val context: Context) {
     }
 
     /**
-     * Decodes a Base64 image returned by gemini-nano-banana-3 and saves it locally.
+     * Decodes a Base64 image returned by Gemini / Imagen and saves it locally.
      */
     suspend fun saveGeneratedBase64Image(
         base64Data: String,

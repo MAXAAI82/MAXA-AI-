@@ -218,8 +218,7 @@ fun NexusAiRoot() {
                                             outcome.reason,
                                             Toast.LENGTH_LONG
                                         ).show()
-                                        authError = null
-                                        authState = AuthGateState.ActiveSession(AuthUserInfo.GUEST)
+                                        authError = outcome.reason
                                     }
 
                                     is GoogleSignInOutcome.Error -> {

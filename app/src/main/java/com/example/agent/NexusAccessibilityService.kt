@@ -3,6 +3,7 @@ package com.example.agent
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.app.SearchManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Path
@@ -11,6 +12,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import java.net.URLEncoder
@@ -18,11 +20,12 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Jarvis Hands-Free Android UI Control & Screen Reading Accessibility Service.
+ * MAXA AI Hands-Free Android UI Control & Screen Reading Accessibility Service.
  *
  * Capabilities:
  * - Reads structured active screen text & interactive UI elements for Gemini Vision/Context
- * - YouTube Auto-Search & Auto-Play (launches YouTube search, waits for results, clicks first video)
+ * - Reliable YouTube Auto-Search & Auto-Play (launches YouTube search, waits for results,
+ *   skips channel headers / Shorts shelves / ads, and taps the first playable video card)
  * - Voice-driven clicking by visible text/description, directional scrolling, typing, Back/Home/Recents
  * - Launching any installed app by natural name
  */
@@ -36,14 +39,88 @@ class NexusAccessibilityService : AccessibilityService() {
     @Volatile
     private var pendingYouTubeDeadlineMs: Long = 0L
 
+    @Volatile
+    private var lastYouTubeAttemptAtMs: Long = 0L
+
+    @Volatile
+    private var youtubeScrollAttempts: Int = 0
+
     private var youtubePollRunnable: Runnable? = null
 
     companion object {
         private const val YOUTUBE_PACKAGE = "com.google.android.youtube"
+        private const val YOUTUBE_WATCH_TIMEOUT_MS = 13500L
+        private const val YOUTUBE_EVENT_DEBOUNCE_MS = 420L
+
+        private val DURATION_REGEX = Regex("\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b")
 
         @Volatile
         var instance: NexusAccessibilityService? = null
             private set
+
+        /**
+         * Opens Android Accessibility Settings with component-highlight extras pointing directly
+         * to MAXA AI System Agent where supported by the device OEM.
+         */
+        fun openAccessibilitySettings(context: Context): Boolean {
+            val componentName = ComponentName(
+                context.packageName,
+                NexusAccessibilityService::class.java.name
+            ).flattenToString()
+
+            val highlightBundle = Bundle().apply {
+                putString(":settings:fragment_args_key", componentName)
+            }
+
+            val directIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                putExtra(":settings:fragment_args_key", componentName)
+                putExtra(":settings:show_fragment_args", highlightBundle)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+
+            return try {
+                context.startActivity(directIntent)
+                true
+            } catch (_: Exception) {
+                try {
+                    val fallback = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(fallback)
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        }
+
+        /**
+         * Strips Hindi, Hinglish, and English voice filler words around a song/video request
+         * so YouTube returns crisp video search results.
+         */
+        fun sanitizeYouTubeQuery(rawQuery: String): String {
+            var q = rawQuery.trim()
+            if (q.isEmpty()) return ""
+
+            val fillerPatterns = listOf(
+                Regex("^(please|hey maxa|maxa|ok maxa|jarvis)\\s+", RegexOption.IGNORE_CASE),
+                Regex("^(play|start|chala\\s*do|chalao|baja\\s*do|bajao|sunao)\\s+", RegexOption.IGNORE_CASE),
+                Regex("\\s+(on|in|pe|par|mein|me)\\s+youtube\\b.*$", RegexOption.IGNORE_CASE),
+                Regex("\\s+youtube\\s+(par|pe|mein|me)\\b.*$", RegexOption.IGNORE_CASE),
+                Regex("\\s+(chala\\s*do|chalao|baja\\s*do|bajao|sunao|play\\s*karo|play\\s*kar\\s*do|laga\\s*do)\\s*$", RegexOption.IGNORE_CASE),
+                Regex("\\s+ka\\s+(gana|gaana|song|video)\\s*$", RegexOption.IGNORE_CASE),
+                Regex("\\s+ke\\s+(gane|gaane|songs|videos)\\s*$", RegexOption.IGNORE_CASE)
+            )
+
+            for (pattern in fillerPatterns) {
+                val updated = pattern.replace(q, " ").trim()
+                if (updated.isNotBlank()) {
+                    q = updated
+                }
+            }
+
+            return q.replace(Regex("\\s{2,}"), " ").trim().ifBlank { rawQuery.trim() }
+        }
 
         /**
          * Launches an installed app by natural spoken name (e.g., "YouTube", "WhatsApp", "Chrome", "Settings").
@@ -90,7 +167,7 @@ class NexusAccessibilityService : AccessibilityService() {
             }
 
             if (query == "settings" || query == "setting") {
-                val settingsIntent = Intent(android.provider.Settings.ACTION_SETTINGS).apply {
+                val settingsIntent = Intent(Settings.ACTION_SETTINGS).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(settingsIntent)
@@ -138,7 +215,7 @@ class NexusAccessibilityService : AccessibilityService() {
          * arms the automatic first-video clicker so playback begins hands-free.
          */
         fun launchYouTubeSearchAndAutoPlay(context: Context, query: String): Boolean {
-            val cleaned = query.trim()
+            val cleaned = sanitizeYouTubeQuery(query)
             if (cleaned.isEmpty()) return false
 
             val pm = context.packageManager
@@ -153,7 +230,6 @@ class NexusAccessibilityService : AccessibilityService() {
 
             return try {
                 if (youtubeInstalled) {
-                    // Use YouTube's ACTION_SEARCH intent to jump straight to search results
                     val searchIntent = Intent(Intent.ACTION_SEARCH).apply {
                         setPackage(YOUTUBE_PACKAGE)
                         putExtra(SearchManager.QUERY, cleaned)
@@ -200,14 +276,21 @@ class NexusAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val activeQuery = pendingYouTubeQuery ?: return
-        val pkg = event?.packageName?.toString().orEmpty()
-        if (System.currentTimeMillis() > pendingYouTubeDeadlineMs) {
+        val now = System.currentTimeMillis()
+        if (now > pendingYouTubeDeadlineMs) {
             cancelYouTubeAutoPlay()
             return
         }
-        if (pkg == YOUTUBE_PACKAGE) {
-            attemptClickFirstYouTubeResult(activeQuery)
-        }
+        val pkg = event?.packageName?.toString().orEmpty()
+        if (pkg != YOUTUBE_PACKAGE) return
+        if (now - lastYouTubeAttemptAtMs < YOUTUBE_EVENT_DEBOUNCE_MS) return
+
+        // Wait at least 1.1s from arming before reacting to events so search results can populate
+        val armedAtMs = pendingYouTubeDeadlineMs - YOUTUBE_WATCH_TIMEOUT_MS
+        if (now - armedAtMs < 1100L) return
+
+        lastYouTubeAttemptAtMs = now
+        attemptClickFirstYouTubeResult(activeQuery)
     }
 
     override fun onInterrupt() {
@@ -225,37 +308,50 @@ class NexusAccessibilityService : AccessibilityService() {
 
     /**
      * Arms a timed watcher that waits for YouTube search results to render,
-     * then automatically taps the first genuine video result.
+     * skips channel headers & Shorts shelves, and automatically taps the first genuine video card.
      */
     fun armYouTubeAutoPlay(query: String) {
         cancelYouTubeAutoPlay()
         pendingYouTubeQuery = query
-        pendingYouTubeDeadlineMs = System.currentTimeMillis() + 7500L
+        pendingYouTubeDeadlineMs = System.currentTimeMillis() + YOUTUBE_WATCH_TIMEOUT_MS
+        lastYouTubeAttemptAtMs = 0L
+        youtubeScrollAttempts = 0
 
         val poller = object : Runnable {
             override fun run() {
                 val activeQuery = pendingYouTubeQuery ?: return
-                if (System.currentTimeMillis() > pendingYouTubeDeadlineMs) {
+                val now = System.currentTimeMillis()
+                if (now > pendingYouTubeDeadlineMs) {
                     cancelYouTubeAutoPlay()
                     return
                 }
+                lastYouTubeAttemptAtMs = now
                 val clicked = attemptClickFirstYouTubeResult(activeQuery)
                 if (!clicked) {
-                    mainHandler.postDelayed(this, 550L)
+                    mainHandler.postDelayed(this, 500L)
                 }
             }
         }
         youtubePollRunnable = poller
-        // Give YouTube ~1.3s to open and populate search results before first click attempt
-        mainHandler.postDelayed(poller, 1300L)
+        // Give YouTube ~1.5s to launch and load search results before first click attempt
+        mainHandler.postDelayed(poller, 1500L)
     }
 
     private fun cancelYouTubeAutoPlay() {
         pendingYouTubeQuery = null
         pendingYouTubeDeadlineMs = 0L
+        lastYouTubeAttemptAtMs = 0L
+        youtubeScrollAttempts = 0
         youtubePollRunnable?.let { mainHandler.removeCallbacks(it) }
         youtubePollRunnable = null
     }
+
+    private data class VideoCandidate(
+        val score: Int,
+        val top: Int,
+        val node: AccessibilityNodeInfo,
+        val bounds: Rect
+    )
 
     private fun attemptClickFirstYouTubeResult(query: String): Boolean {
         val root = rootInActiveWindow ?: return false
@@ -265,23 +361,45 @@ class NexusAccessibilityService : AccessibilityService() {
         val displayMetrics = resources.displayMetrics
         val screenH = displayMetrics.heightPixels
         val screenW = displayMetrics.widthPixels
+        if (screenH <= 0 || screenW <= 0) return false
 
-        // If already on the video watch/player screen, stop waiting
-        val alreadyPlaying = findNodes(root, maxNodes = 160) { node ->
+        val allNodes = collectNodes(root, maxNodes = 360)
+
+        // Verify we are NOT already on an expanded full video watch screen.
+        // Explicitly ignore minimized bottom mini-players (which sit near the bottom with small height).
+        val expandedWatchPlayerVisible = allNodes.any { node ->
             val id = node.viewIdResourceName?.lowercase().orEmpty()
-            id.contains("player_view") || id.contains("watch_player") || id.contains("player_control_play_pause")
-        }.isNotEmpty()
-        if (alreadyPlaying) {
-            cancelYouTubeAutoPlay()
-            return true
+            val isWatchPlayerId = id.contains("watch_player") ||
+                id.contains("player_control_play_pause") ||
+                id.contains("watch_while_time_bar_view") ||
+                (id.contains("player_view") && !id.contains("mini"))
+            if (!isWatchPlayerId) return@any false
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            rect.height() >= (screenH * 0.20f).toInt() && rect.top < (screenH * 0.35f).toInt()
+        }
+
+        // Only treat expanded player as "already playing" after we've actually given search results
+        // time to appear (avoid false abort if YouTube had a previous video open right before search).
+        val elapsedMs = System.currentTimeMillis() - (pendingYouTubeDeadlineMs - YOUTUBE_WATCH_TIMEOUT_MS)
+        if (expandedWatchPlayerVisible && elapsedMs > 2800L) {
+            val hasSearchBar = allNodes.any { node ->
+                val id = node.viewIdResourceName?.lowercase().orEmpty()
+                id.contains("search_edit_text") || id.contains("search_query")
+            }
+            if (!hasSearchBar) {
+                cancelYouTubeAutoPlay()
+                return true
+            }
         }
 
         val queryTokens = query.lowercase()
-            .split(Regex("\\s+"))
-            .filter { it.length >= 3 }
+            .split(Regex("[^a-z0-9\\u0900-\\u097F]+"))
+            .filter { it.length >= 2 }
 
-        val candidates = mutableListOf<Pair<Int, AccessibilityNodeInfo>>()
-        val allNodes = collectNodes(root, maxNodes = 260)
+        val candidates = mutableListOf<VideoCandidate>()
+        val seenBounds = HashSet<String>()
+        var sawChannelOrShortsOnly = false
 
         for (node in allNodes) {
             val bounds = Rect()
@@ -290,65 +408,326 @@ class NexusAccessibilityService : AccessibilityService() {
             val height = bounds.height()
 
             // Must be visibly positioned inside the main results viewport (below search bar & filter chips)
-            if (bounds.top < (screenH * 0.16f).toInt() || bounds.top > (screenH * 0.80f).toInt()) {
+            if (bounds.top < (screenH * 0.14f).toInt() || bounds.top > (screenH * 0.86f).toInt()) {
                 continue
             }
-            if (width < (screenW * 0.35f).toInt() || height < 50) continue
+            if (bounds.bottom <= bounds.top || width < (screenW * 0.42f).toInt()) continue
+            if (height < (screenH * 0.06f).toInt() || height > (screenH * 0.60f).toInt()) continue
 
             val viewId = node.viewIdResourceName?.lowercase().orEmpty()
-            val text = node.text?.toString().orEmpty()
-            val desc = node.contentDescription?.toString().orEmpty()
-            val combined = "$text $desc".trim()
-            val lower = combined.lowercase()
+            if (isChromeOrAdViewId(viewId)) continue
 
-            // Skip ads, sponsored tiles, search boxes, shorts shelves, and navigation chrome
-            if (lower.contains("sponsored") ||
-                lower.contains("ad ·") ||
-                lower.contains("visit advertiser") ||
-                lower.contains("search youtube") ||
-                viewId.contains("search") ||
-                viewId.contains("chip") ||
-                viewId.contains("bottom_bar")
+            // Resolve the clickable card/row container and gather its combined visible text
+            val clickTarget = findVideoCardClickableTarget(node, screenW, screenH) ?: node
+            val targetBounds = Rect()
+            clickTarget.getBoundsInScreen(targetBounds)
+            if (targetBounds.top < (screenH * 0.13f).toInt() ||
+                targetBounds.width() < (screenW * 0.42f).toInt() ||
+                targetBounds.height() < (screenH * 0.06f).toInt() ||
+                targetBounds.height() > (screenH * 0.62f).toInt()
             ) {
                 continue
             }
 
+            // Skip overflow menu buttons on far right edge
+            if (targetBounds.left > (screenW * 0.78f).toInt() && targetBounds.width() < (screenW * 0.25f).toInt()) {
+                continue
+            }
+
+            val boundsKey = "${targetBounds.left},${targetBounds.top},${targetBounds.right},${targetBounds.bottom}"
+            if (!seenBounds.add(boundsKey)) continue
+
+            val cardText = collectCardSubtreeText(clickTarget, maxDepth = 4, maxNodes = 32)
+            val lower = cardText.lowercase()
+            val targetViewId = clickTarget.viewIdResourceName?.lowercase().orEmpty()
+
+            if (isChromeOrAdViewId(targetViewId) || isAdOrSponsoredText(lower)) {
+                continue
+            }
+
+            // Explicitly skip Channel Header cards (e.g., Artist Official Channel with Subscribe button)
+            if (isChannelHeaderCard(lower, targetViewId, clickTarget)) {
+                sawChannelOrShortsOnly = true
+                continue
+            }
+
+            // Explicitly skip Shorts shelves & individual vertical Shorts cards
+            if (isShortsCard(lower, targetViewId, targetBounds, clickTarget)) {
+                sawChannelOrShortsOnly = true
+                continue
+            }
+
+            // Calculate playable video confidence score
+            val hasDuration = DURATION_REGEX.containsMatchIn(cardText) ||
+                lower.contains("minutes") ||
+                lower.contains("seconds") ||
+                lower.contains("minute,") ||
+                lower.contains("second") ||
+                lower.contains("hours")
+
+            val hasVideoMeta = lower.contains("views") ||
+                lower.contains("view") ||
+                lower.contains("ago") ||
+                lower.contains("watching") ||
+                lower.contains("play video") ||
+                lower.contains("streamed")
+
+            val hasVideoViewId = targetViewId.contains("video") ||
+                targetViewId.contains("thumbnail") ||
+                viewId.contains("video_title") ||
+                viewId.contains("thumbnail") ||
+                viewId.contains("video_info")
+
             var score = 0
-            if (viewId.contains("video_title") || viewId.contains("thumbnail") || viewId.contains("video_info")) {
-                score += 65
-            }
-            if (desc.contains("views", ignoreCase = true) ||
-                desc.contains("minutes", ignoreCase = true) ||
-                desc.contains("seconds", ignoreCase = true) ||
-                desc.contains("ago", ignoreCase = true) ||
-                desc.contains("play video", ignoreCase = true)
-            ) {
-                score += 55
-            }
-            if (combined.length >= 16 && height >= (screenH * 0.08f).toInt()) {
+            if (hasDuration) score += 80
+            if (hasVideoMeta) score += 65
+            if (hasVideoViewId) score += 55
+            if (cardText.length >= 18 && targetBounds.height() >= (screenH * 0.11f).toInt()) {
                 score += 25
             }
-            // Boost if title/description contains tokens from the requested song/video
-            val matchedTokens = queryTokens.count { token -> lower.contains(token) }
-            score += matchedTokens * 18
 
-            // Prefer items higher up in the results list
-            val verticalBonus = ((screenH - bounds.top) * 20 / max(1, screenH))
+            // Reject items that have neither duration/video-metadata nor known video view IDs
+            if (!hasDuration && !hasVideoMeta && !hasVideoViewId) {
+                continue
+            }
+
+            // Slightly penalize mixes/playlists when a direct single video is available
+            if (lower.contains("mix -") || lower.contains("full playlist") || lower.contains("view full playlist")) {
+                score -= 30
+            }
+
+            val matchedTokens = queryTokens.count { token -> lower.contains(token) }
+            score += matchedTokens * 22
+
+            // Strong preference for the topmost playable video card in search results
+            val verticalBonus = ((screenH - targetBounds.top) * 48 / max(1, screenH))
             score += verticalBonus
 
-            if (score >= 60) {
-                val clickTarget = findClickableAncestor(node) ?: node
-                candidates.add(score to clickTarget)
+            if (score >= 75) {
+                candidates.add(
+                    VideoCandidate(
+                        score = score,
+                        top = targetBounds.top,
+                        node = clickTarget,
+                        bounds = targetBounds
+                    )
+                )
             }
         }
 
-        val bestTarget = candidates.maxByOrNull { it.first }?.second ?: return false
-        val clicked = clickNodeOrGesture(bestTarget)
+        if (candidates.isEmpty()) {
+            // If top of viewport is filled only by a Channel Header + Shorts shelf, scroll down once
+            if (sawChannelOrShortsOnly && youtubeScrollAttempts < 2 && elapsedMs > 2600L) {
+                youtubeScrollAttempts++
+                scrollScreen("down")
+            }
+            return false
+        }
+
+        // Prefer the highest-scoring playable video card; break close ties in favor of the higher-up card
+        val bestCandidate = candidates
+            .sortedWith(compareByDescending<VideoCandidate> { it.score }.thenBy { it.top })
+            .first()
+
+        val clicked = clickVideoCardSafely(bestCandidate.node, bestCandidate.bounds)
         if (clicked) {
             cancelYouTubeAutoPlay()
             AgentStateHub.updateLastActionSummary("Auto-playing \"$query\" on YouTube")
         }
         return clicked
+    }
+
+    private fun isChromeOrAdViewId(viewId: String): Boolean {
+        if (viewId.isEmpty()) return false
+        return viewId.contains("search") ||
+            viewId.contains("chip") ||
+            viewId.contains("filter") ||
+            viewId.contains("bottom_bar") ||
+            viewId.contains("pivot_bar") ||
+            viewId.contains("mini_player") ||
+            viewId.contains("floaty_bar") ||
+            viewId.contains("overflow") ||
+            viewId.contains("menu_button") ||
+            viewId.contains("ad_badge") ||
+            viewId.contains("promoted")
+    }
+
+    private fun isAdOrSponsoredText(lower: String): Boolean {
+        return lower.contains("sponsored") ||
+            lower.contains("ad ·") ||
+            lower.contains("· ad") ||
+            lower.contains("visit advertiser") ||
+            lower.contains("search youtube") ||
+            lower.contains("voice search") ||
+            lower.contains("navigate up") ||
+            lower.contains("filters")
+    }
+
+    private fun isChannelHeaderCard(
+        lowerText: String,
+        viewId: String,
+        node: AccessibilityNodeInfo
+    ): Boolean {
+        if (viewId.contains("channel") || viewId.contains("subscribe") || viewId.contains("artist_header")) {
+            return true
+        }
+        val hasDuration = DURATION_REGEX.containsMatchIn(lowerText) ||
+            lowerText.contains("minutes") ||
+            lowerText.contains("seconds")
+
+        // Channel headers explicitly advertise subscribers / subscribe / go to channel without video duration
+        val hasChannelKeywords = lowerText.contains("subscribers") ||
+            lowerText.contains("subscriber") ||
+            lowerText.contains("official artist channel") ||
+            lowerText.contains("go to channel") ||
+            lowerText.contains("view channel") ||
+            (lowerText.contains("subscribe") && !hasDuration) ||
+            (lowerText.contains("subscribed") && !hasDuration)
+
+        if (hasChannelKeywords && !hasDuration) return true
+
+        // Also inspect immediate descendant view IDs for a Subscribe button inside this card
+        if (!hasDuration && hasDescendantMatching(node, maxNodes = 24) { child ->
+                val cid = child.viewIdResourceName?.lowercase().orEmpty()
+                val ctxt = "${child.text?.toString().orEmpty()} ${child.contentDescription?.toString().orEmpty()}".lowercase()
+                cid.contains("subscribe") || ctxt.trim() == "subscribe" || ctxt.trim() == "subscribed"
+            }
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isShortsCard(
+        lowerText: String,
+        viewId: String,
+        bounds: Rect,
+        node: AccessibilityNodeInfo
+    ): Boolean {
+        if (viewId.contains("reel") || viewId.contains("shorts") || viewId.contains("short_shelf")) {
+            return true
+        }
+        if (lowerText.contains("shorts") ||
+            lowerText.contains("play short") ||
+            lowerText.contains("#short")
+        ) {
+            return true
+        }
+        // Check ancestors up to 3 levels for a Shorts shelf / horizontal reel RecyclerView
+        var parent = node.parent
+        var depth = 0
+        while (parent != null && depth < 3) {
+            val pid = parent.viewIdResourceName?.lowercase().orEmpty()
+            val pdesc = "${parent.text?.toString().orEmpty()} ${parent.contentDescription?.toString().orEmpty()}".lowercase()
+            if (pid.contains("reel") || pid.contains("shorts") || pdesc.contains("shorts")) {
+                return true
+            }
+            parent = parent.parent
+            depth++
+        }
+        // Tall narrow portrait tile is typically a Shorts card inside a carousel
+        val isPortraitTile = bounds.height() > (bounds.width() * 1.28f)
+        if (isPortraitTile && !DURATION_REGEX.containsMatchIn(lowerText)) {
+            return true
+        }
+        return false
+    }
+
+    private fun findVideoCardClickableTarget(
+        node: AccessibilityNodeInfo,
+        screenW: Int,
+        screenH: Int
+    ): AccessibilityNodeInfo? {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 5) {
+            val rect = Rect()
+            current.getBoundsInScreen(rect)
+            // Never climb up to the entire RecyclerView / full-screen container
+            if (rect.height() > (screenH * 0.68f).toInt()) {
+                break
+            }
+            if (current.isClickable && rect.width() >= (screenW * 0.40f).toInt()) {
+                return current
+            }
+            current = current.parent
+            depth++
+        }
+        return null
+    }
+
+    private fun collectCardSubtreeText(
+        root: AccessibilityNodeInfo,
+        maxDepth: Int,
+        maxNodes: Int
+    ): String {
+        val sb = StringBuilder()
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.add(root to 0)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < maxNodes) {
+            val (curr, depth) = queue.removeFirst()
+            visited++
+            val t = curr.text?.toString()?.trim().orEmpty()
+            val d = curr.contentDescription?.toString()?.trim().orEmpty()
+            if (t.isNotEmpty()) {
+                if (sb.isNotEmpty()) sb.append(' ')
+                sb.append(t)
+            }
+            if (d.isNotEmpty() && !d.equals(t, ignoreCase = true)) {
+                if (sb.isNotEmpty()) sb.append(' ')
+                sb.append(d)
+            }
+            if (depth < maxDepth) {
+                val count = curr.childCount
+                for (i in 0 until count) {
+                    val child = curr.getChild(i)
+                    if (child != null) {
+                        queue.add(child to (depth + 1))
+                    }
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun hasDescendantMatching(
+        root: AccessibilityNodeInfo,
+        maxNodes: Int,
+        predicate: (AccessibilityNodeInfo) -> Boolean
+    ): Boolean {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < maxNodes) {
+            val curr = queue.removeFirst()
+            visited++
+            if (curr !== root && predicate(curr)) return true
+            for (i in 0 until curr.childCount) {
+                curr.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Clicks a YouTube video card safely — tapping the thumbnail/left-center area via gesture
+     * if ACTION_CLICK isn't directly supported, so we never hit the right-side 3-dot menu button.
+     */
+    private fun clickVideoCardSafely(node: AccessibilityNodeInfo, bounds: Rect): Boolean {
+        if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true
+        }
+        if (bounds.isEmpty) return false
+        val screenW = resources.displayMetrics.widthPixels.toFloat()
+        val screenH = resources.displayMetrics.heightPixels.toFloat()
+        // Aim at ~38% across the card and ~42% down (directly on the video thumbnail / title)
+        val tapX = (bounds.left + bounds.width() * 0.38f).coerceIn(2f, screenW - 2f)
+        val tapY = (bounds.top + bounds.height() * 0.42f).coerceIn(2f, screenH - 2f)
+        val path = Path().apply { moveTo(tapX, tapY) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 95L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchGesture(gesture, null, null)
     }
 
     /**
@@ -513,14 +892,6 @@ class NexusAccessibilityService : AccessibilityService() {
             depth++
         }
         return null
-    }
-
-    private fun findNodes(
-        root: AccessibilityNodeInfo,
-        maxNodes: Int,
-        predicate: (AccessibilityNodeInfo) -> Boolean
-    ): List<AccessibilityNodeInfo> {
-        return collectNodes(root, maxNodes).filter(predicate)
     }
 
     private fun collectNodes(

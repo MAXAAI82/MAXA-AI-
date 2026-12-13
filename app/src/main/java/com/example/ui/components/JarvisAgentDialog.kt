@@ -401,9 +401,8 @@ fun JarvisAgentDialog(
                     Spacer(Modifier.height(10.dp))
                     Tactile3DPillButton(
                         onClick = {
-                            try {
-                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                            } catch (_: Exception) {
+                            val opened = com.example.agent.NexusAccessibilityService.openAccessibilitySettings(context)
+                            if (!opened) {
                                 onPostNotice("Could not open Accessibility Settings.")
                             }
                         },

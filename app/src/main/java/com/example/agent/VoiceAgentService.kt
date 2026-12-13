@@ -40,11 +40,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Persistent Background Jarvis Voice & Live Screen Vision Foreground Service.
+ * Persistent Background MAXA AI Voice & Live Screen Vision Foreground Service.
  *
- * Keeps Nexus AI listening, speaking, reading the screen via [ScreenCaptureManager]
+ * Keeps MAXA AI listening, speaking, reading the screen via [ScreenCaptureManager]
  * + [NexusAccessibilityService], and executing hands-free Android commands even when
- * the app is minimized or the user is inside YouTube, Chrome, WhatsApp, or other apps.
+ * the app is minimized or the user switches to YouTube, Chrome, WhatsApp, or Home.
  */
 class VoiceAgentService : Service() {
 
@@ -61,7 +61,11 @@ class VoiceAgentService : Service() {
 
     private var activeVoiceState: OrbVoiceState = OrbVoiceState.IDLE
     private var isMediaProjectionForegroundActive = false
+    private var isContinuousCallActive = false
+    private var isForegroundAppOwningMic = false
+    private var selectedLanguageTag: String = VoiceInputLanguage.HINGLISH.bcp47Tag
     private var activeRequestJob: Job? = null
+    private var relistenRunnable: Runnable? = null
 
     // Short background conversational memory (last 8 turns)
     private val backgroundMemory = ArrayDeque<Pair<String, String>>()
@@ -75,26 +79,95 @@ class VoiceAgentService : Service() {
         const val ACTION_TOGGLE_LISTEN = "com.example.agent.ACTION_TOGGLE_LISTEN"
         const val ACTION_REFRESH_OVERLAY = "com.example.agent.ACTION_REFRESH_OVERLAY"
         const val ACTION_ENABLE_SCREEN_VISION = "com.example.agent.ACTION_ENABLE_SCREEN_VISION"
+        const val ACTION_PREPARE_LIVE_CALL = "com.example.agent.ACTION_PREPARE_LIVE_CALL"
+        const val ACTION_HANDOFF_BACKGROUND = "com.example.agent.ACTION_HANDOFF_BACKGROUND"
+        const val ACTION_PAUSE_BACKGROUND_MIC = "com.example.agent.ACTION_PAUSE_BACKGROUND_MIC"
+        const val ACTION_END_LIVE_CALL = "com.example.agent.ACTION_END_LIVE_CALL"
 
         const val EXTRA_PROJECTION_RESULT_CODE = "extra_projection_result_code"
         const val EXTRA_PROJECTION_DATA = "extra_projection_data"
+        const val EXTRA_VOICE_LANGUAGE = "extra_voice_language"
+
+        private fun dispatchServiceIntent(context: Context, intent: Intent) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (_: Exception) {
+                try {
+                    context.startService(intent)
+                } catch (_: Exception) {
+                }
+            }
+        }
 
         fun startService(context: Context) {
             val intent = Intent(context, VoiceAgentService::class.java).apply {
                 action = ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            dispatchServiceIntent(context, intent)
         }
 
         fun stopService(context: Context) {
             val intent = Intent(context, VoiceAgentService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        /**
+         * Arms the persistent Foreground Service + floating 3D mini-orb when the user starts
+         * Live Voice Call inside MAXA AI so switching apps never interrupts the call.
+         */
+        fun prepareLiveCall(context: Context, languageTag: String = VoiceInputLanguage.HINGLISH.bcp47Tag) {
+            val intent = Intent(context, VoiceAgentService::class.java).apply {
+                action = ACTION_PREPARE_LIVE_CALL
+                putExtra(EXTRA_VOICE_LANGUAGE, languageTag)
+            }
+            dispatchServiceIntent(context, intent)
+        }
+
+        /**
+         * Hands continuous listening & speaking seamlessly to the background Foreground Service
+         * + floating 3D orb whenever the user switches to YouTube, WhatsApp, or Home.
+         */
+        fun handoffToBackground(context: Context, languageTag: String = VoiceInputLanguage.HINGLISH.bcp47Tag) {
+            val intent = Intent(context, VoiceAgentService::class.java).apply {
+                action = ACTION_HANDOFF_BACKGROUND
+                putExtra(EXTRA_VOICE_LANGUAGE, languageTag)
+            }
+            dispatchServiceIntent(context, intent)
+        }
+
+        /**
+         * Pauses only the background SpeechRecognizer when MAXA AI returns to the foreground
+         * so foreground LiveVoiceStage and background service never contend for the mic.
+         */
+        fun pauseBackgroundMic(context: Context) {
+            if (!AgentStateHub.isServiceRunning.value) return
+            val intent = Intent(context, VoiceAgentService::class.java).apply {
+                action = ACTION_PAUSE_BACKGROUND_MIC
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun endLiveCall(context: Context) {
+            if (!AgentStateHub.isServiceRunning.value) return
+            val intent = Intent(context, VoiceAgentService::class.java).apply {
+                action = ACTION_END_LIVE_CALL
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+            }
         }
 
         fun enableScreenVision(context: Context, resultCode: Int, data: Intent) {
@@ -103,11 +176,7 @@ class VoiceAgentService : Service() {
                 putExtra(EXTRA_PROJECTION_RESULT_CODE, resultCode)
                 putExtra(EXTRA_PROJECTION_DATA, data)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            dispatchServiceIntent(context, intent)
         }
     }
 
@@ -123,16 +192,61 @@ class VoiceAgentService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        intent?.getStringExtra(EXTRA_VOICE_LANGUAGE)?.takeIf { it.isNotBlank() }?.let {
+            selectedLanguageTag = it
+        }
+
         when (intent?.action) {
-            ACTION_STOP -> {
+            ACTION_STOP, ACTION_END_LIVE_CALL -> {
                 stopAgentAndSelf()
                 return START_NOT_STICKY
             }
 
-            ACTION_TOGGLE_LISTEN -> {
+            ACTION_PREPARE_LIVE_CALL -> {
+                isContinuousCallActive = true
+                isForegroundAppOwningMic = true
+                AgentStateHub.setContinuousCallActive(true)
                 promoteToForeground(includeMediaProjection = isMediaProjectionForegroundActive)
                 AgentStateHub.setServiceRunning(true)
                 ensureOverlayAttached()
+                // Hide floating mini-orb while user is inside full-screen LiveVoiceStage in-app
+                setOverlayVisibility(visible = false)
+                cancelPendingRelisten()
+                stopListeningInternal()
+                setVoiceState(OrbVoiceState.IDLE)
+                return START_STICKY
+            }
+
+            ACTION_HANDOFF_BACKGROUND -> {
+                isContinuousCallActive = true
+                isForegroundAppOwningMic = false
+                AgentStateHub.setContinuousCallActive(true)
+                promoteToForeground(includeMediaProjection = isMediaProjectionForegroundActive)
+                AgentStateHub.setServiceRunning(true)
+                ensureOverlayAttached()
+                setOverlayVisibility(visible = true)
+                // Delay slightly so foreground Activity's SpeechRecognizer releases the audio focus cleanly
+                scheduleBackgroundRelisten(380L)
+                return START_STICKY
+            }
+
+            ACTION_PAUSE_BACKGROUND_MIC -> {
+                isForegroundAppOwningMic = true
+                cancelPendingRelisten()
+                activeRequestJob?.cancel()
+                stopListeningInternal()
+                ttsManager.stop()
+                setOverlayVisibility(visible = false)
+                setVoiceState(OrbVoiceState.IDLE)
+                return START_STICKY
+            }
+
+            ACTION_TOGGLE_LISTEN -> {
+                isForegroundAppOwningMic = false
+                promoteToForeground(includeMediaProjection = isMediaProjectionForegroundActive)
+                AgentStateHub.setServiceRunning(true)
+                ensureOverlayAttached()
+                setOverlayVisibility(visible = true)
                 toggleListening()
                 return START_STICKY
             }
@@ -141,6 +255,7 @@ class VoiceAgentService : Service() {
                 promoteToForeground(includeMediaProjection = isMediaProjectionForegroundActive)
                 AgentStateHub.setServiceRunning(true)
                 ensureOverlayAttached()
+                setOverlayVisibility(visible = !isForegroundAppOwningMic)
                 return START_STICKY
             }
 
@@ -158,6 +273,7 @@ class VoiceAgentService : Service() {
                 promoteToForeground(includeMediaProjection = isMediaProjectionForegroundActive)
                 AgentStateHub.setServiceRunning(true)
                 ensureOverlayAttached()
+                setOverlayVisibility(visible = !isForegroundAppOwningMic)
 
                 if (resultCode == Activity.RESULT_OK && projectionData != null) {
                     val ok = ScreenCaptureManager.initializeFromConsent(applicationContext, resultCode, projectionData)
@@ -169,9 +285,11 @@ class VoiceAgentService : Service() {
             }
 
             else -> {
+                isForegroundAppOwningMic = false
                 promoteToForeground(includeMediaProjection = isMediaProjectionForegroundActive)
                 AgentStateHub.setServiceRunning(true)
                 ensureOverlayAttached()
+                setOverlayVisibility(visible = true)
                 return START_STICKY
             }
         }
@@ -180,6 +298,7 @@ class VoiceAgentService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        cancelPendingRelisten()
         activeRequestJob?.cancel()
         stopListeningInternal()
         try {
@@ -190,12 +309,17 @@ class VoiceAgentService : Service() {
         removeOverlay()
         ttsManager.shutdown()
         ScreenCaptureManager.release()
+        isContinuousCallActive = false
         AgentStateHub.setServiceRunning(false)
         serviceScope.cancel()
         super.onDestroy()
     }
 
     private fun stopAgentAndSelf() {
+        isContinuousCallActive = false
+        isForegroundAppOwningMic = false
+        cancelPendingRelisten()
+        activeRequestJob?.cancel()
         stopListeningInternal()
         ttsManager.stop()
         removeOverlay()
@@ -223,7 +347,6 @@ class VoiceAgentService : Service() {
         try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
         } catch (_: SecurityException) {
-            // Safe fallback if a specific FGS type was denied by OEM/OS policy
             try {
                 ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
             } catch (_: Exception) {
@@ -239,7 +362,7 @@ class VoiceAgentService : Service() {
                 getString(R.string.jarvis_notification_channel_name),
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Persistent Jarvis voice assistant & floating 3D mini-orb"
+                description = "Persistent MAXA AI voice assistant & floating 3D mini-orb"
                 setShowBadge(false)
             }
             mgr.createNotificationChannel(channel)
@@ -281,7 +404,11 @@ class VoiceAgentService : Service() {
             OrbVoiceState.LISTENING -> getString(R.string.jarvis_notification_listening)
             OrbVoiceState.THINKING -> getString(R.string.jarvis_notification_thinking)
             OrbVoiceState.SPEAKING -> getString(R.string.jarvis_notification_speaking)
-            OrbVoiceState.IDLE -> getString(R.string.jarvis_notification_idle)
+            OrbVoiceState.IDLE -> if (isContinuousCallActive) {
+                "Live Voice Call active — ready across all apps"
+            } else {
+                getString(R.string.jarvis_notification_idle)
+            }
         }
 
         return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
@@ -293,12 +420,12 @@ class VoiceAgentService : Service() {
             .setContentIntent(openAppPending)
             .addAction(
                 android.R.drawable.ic_btn_speak_now,
-                if (state == OrbVoiceState.LISTENING) "Stop Mic" else "Listen",
+                if (state == OrbVoiceState.LISTENING) "Pause Mic" else "Listen",
                 toggleListenPending
             )
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
-                "Stop",
+                "End",
                 stopPending
             )
             .build()
@@ -315,6 +442,13 @@ class VoiceAgentService : Service() {
         mainHandler.post {
             overlayView?.updateVoiceState(newState)
             refreshNotification()
+        }
+    }
+
+    private fun setOverlayVisibility(visible: Boolean) {
+        mainHandler.post {
+            overlayView?.visibility = if (visible) android.view.View.VISIBLE else android.view.View.GONE
+            AgentStateHub.setOverlayVisible(visible && overlayView != null)
         }
     }
 
@@ -396,6 +530,27 @@ class VoiceAgentService : Service() {
         startActivity(intent)
     }
 
+    private fun cancelPendingRelisten() {
+        relistenRunnable?.let { mainHandler.removeCallbacks(it) }
+        relistenRunnable = null
+    }
+
+    private fun scheduleBackgroundRelisten(delayMs: Long) {
+        cancelPendingRelisten()
+        if (!isContinuousCallActive || isForegroundAppOwningMic) return
+        val runnable = Runnable {
+            relistenRunnable = null
+            if (isContinuousCallActive &&
+                !isForegroundAppOwningMic &&
+                AgentStateHub.isServiceRunning.value
+            ) {
+                startListeningInternal()
+            }
+        }
+        relistenRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
     private fun initSpeechRecognizer() {
         mainHandler.post {
             if (!SpeechRecognizer.isRecognitionAvailable(this)) return@post
@@ -421,7 +576,21 @@ class VoiceAgentService : Service() {
 
                     override fun onError(error: Int) {
                         overlayView?.updateAudioLevel(0f)
-                        if (activeVoiceState == OrbVoiceState.LISTENING) {
+                        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                            isContinuousCallActive = false
+                            AgentStateHub.setContinuousCallActive(false)
+                            setVoiceState(OrbVoiceState.IDLE)
+                            return
+                        }
+                        if (isContinuousCallActive && !isForegroundAppOwningMic && activeVoiceState == OrbVoiceState.LISTENING) {
+                            val retryDelay = when (error) {
+                                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 850L
+                                SpeechRecognizer.ERROR_NO_MATCH,
+                                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 550L
+                                else -> 1000L
+                            }
+                            scheduleBackgroundRelisten(retryDelay)
+                        } else if (activeVoiceState == OrbVoiceState.LISTENING) {
                             setVoiceState(OrbVoiceState.IDLE)
                         }
                     }
@@ -435,6 +604,8 @@ class VoiceAgentService : Service() {
                             .orEmpty()
                         if (spoken.isNotEmpty()) {
                             handleSpokenCommand(spoken)
+                        } else if (isContinuousCallActive && !isForegroundAppOwningMic) {
+                            scheduleBackgroundRelisten(480L)
                         } else {
                             setVoiceState(OrbVoiceState.IDLE)
                         }
@@ -463,32 +634,43 @@ class VoiceAgentService : Service() {
     private fun toggleListening() {
         when (activeVoiceState) {
             OrbVoiceState.LISTENING -> {
+                isContinuousCallActive = false
+                AgentStateHub.setContinuousCallActive(false)
+                cancelPendingRelisten()
                 stopListeningInternal()
                 setVoiceState(OrbVoiceState.IDLE)
             }
 
             OrbVoiceState.SPEAKING -> {
+                isContinuousCallActive = true
+                AgentStateHub.setContinuousCallActive(true)
                 ttsManager.stop()
                 startListeningInternal()
             }
 
             OrbVoiceState.THINKING -> {
+                isContinuousCallActive = true
+                AgentStateHub.setContinuousCallActive(true)
                 activeRequestJob?.cancel()
                 startListeningInternal()
             }
 
             OrbVoiceState.IDLE -> {
+                isContinuousCallActive = true
+                AgentStateHub.setContinuousCallActive(true)
                 startListeningInternal()
             }
         }
     }
 
     private fun startListeningInternal() {
+        if (isForegroundAppOwningMic) return
         if (!AgentStateHub.hasRecordAudioPermission(this)) {
             speakReply("Please allow microphone permission inside MAXA AI first.", autoRelisten = false)
             return
         }
         mainHandler.post {
+            if (isForegroundAppOwningMic) return@post
             if (speechRecognizer == null) {
                 initSpeechRecognizer()
             }
@@ -500,16 +682,21 @@ class VoiceAgentService : Service() {
             setVoiceState(OrbVoiceState.LISTENING)
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, VoiceInputLanguage.HINGLISH.bcp47Tag)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, VoiceInputLanguage.HINGLISH.bcp47Tag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, selectedLanguageTag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, selectedLanguageTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1450L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
             }
             try {
                 recognizer.cancel()
                 recognizer.startListening(intent)
             } catch (_: Exception) {
-                setVoiceState(OrbVoiceState.IDLE)
+                if (isContinuousCallActive) {
+                    scheduleBackgroundRelisten(900L)
+                } else {
+                    setVoiceState(OrbVoiceState.IDLE)
+                }
             }
         }
     }
@@ -525,6 +712,7 @@ class VoiceAgentService : Service() {
     }
 
     private fun handleSpokenCommand(spoken: String) {
+        cancelPendingRelisten()
         AgentStateHub.updateLastTranscript(spoken)
         setVoiceState(OrbVoiceState.THINKING)
 
@@ -541,7 +729,7 @@ class VoiceAgentService : Service() {
                 if (capturedFrameBase64 == null && screenTreeText.isNullOrBlank()) {
                     speakReply(
                         "Please enable Screen Vision or Accessibility inside MAXA AI so I can see your screen.",
-                        autoRelisten = false
+                        autoRelisten = isContinuousCallActive
                     )
                     return@launch
                 }
@@ -551,14 +739,14 @@ class VoiceAgentService : Service() {
             val latestRepo = AgentStateHub.getOrCreateAdminRepository(applicationContext)
             geminiEngine = GeminiApiEngine(latestRepo, ChatImageManager(applicationContext))
 
-            var result = geminiEngine.generateAgentReplyWithVision(
+            val result = geminiEngine.generateAgentReplyWithVision(
                 userPrompt = spoken,
                 recentTurns = backgroundMemory.toList(),
                 screenJpegBase64 = capturedFrameBase64,
                 screenAccessibilityTree = screenTreeText
             )
 
-            when (val res = result) {
+            when (result) {
                 StreamResult.NoActiveKeys -> {
                     speakReply(
                         "AI service is currently being configured. Please add an active Gemini API key in the Admin Panel.",
@@ -568,12 +756,15 @@ class VoiceAgentService : Service() {
                 }
 
                 is StreamResult.AllKeysFailed -> {
-                    speakReply("Sorry, I couldn't connect right now. Please try again in a moment.", autoRelisten = false)
+                    speakReply(
+                        "Sorry, I couldn't connect right now. Please try again in a moment.",
+                        autoRelisten = isContinuousCallActive
+                    )
                     return@launch
                 }
 
                 is StreamResult.Success -> {
-                    var parsed = VoiceCommandRouter.parseReply(res.fullText)
+                    var parsed = VoiceCommandRouter.parseReply(result.fullText)
 
                     // If Gemini requested READ_SCREEN and we hadn't attached a screenshot yet, capture now!
                     val requestedScreenRead = parsed.actions.any { it is AgentAction.ReadScreen }
@@ -595,23 +786,38 @@ class VoiceAgentService : Service() {
                         } else {
                             speakReply(
                                 "I need Screen Share or Accessibility permission enabled in MAXA AI to read your screen.",
-                                autoRelisten = false
+                                autoRelisten = isContinuousCallActive
                             )
                             return@launch
                         }
                     }
 
+                    // Fallback: detect direct YouTube play requests if Gemini didn't emit a tag
+                    val actionsToRun = if (parsed.actions.isEmpty()) {
+                        listOfNotNull(VoiceCommandRouter.detectDirectYouTubePlayIntent(spoken))
+                    } else {
+                        parsed.actions
+                    }
+
                     // Execute all real Android device actions returned by the Voice Command Router
                     var launchedMediaPlayback = false
                     var needsAccessibilityHint = false
-                    for (action in parsed.actions) {
+                    for (action in actionsToRun) {
                         if (action is AgentAction.ReadScreen) continue
-                        val outcome = VoiceCommandRouter.executeAction(applicationContext, action)
+                        val outcome = VoiceCommandRouter.executeAction(
+                            context = applicationContext,
+                            action = action,
+                            requireAccessibilityForYouTubeAutoPlay = false
+                        )
                         if (action is AgentAction.PlayYouTube) {
                             launchedMediaPlayback = true
                         }
                         if (outcome.needsAccessibility) {
                             needsAccessibilityHint = true
+                            AgentStateHub.requestAccessibilityPrompt(
+                                reason = outcome.summary,
+                                pendingYouTubeQuery = outcome.pendingYouTubeQuery
+                            )
                         }
                     }
 
@@ -633,7 +839,11 @@ class VoiceAgentService : Service() {
                     }
 
                     AgentStateHub.updateLastSpokenReply(replyToSpeak)
-                    speakReply(replyToSpeak, autoRelisten = !launchedMediaPlayback && false)
+                    // Keep continuous hands-free voice call active across apps (pause mic only while YouTube plays)
+                    speakReply(
+                        text = replyToSpeak,
+                        autoRelisten = !launchedMediaPlayback && isContinuousCallActive && !isForegroundAppOwningMic
+                    )
                 }
             }
         }
@@ -645,14 +855,14 @@ class VoiceAgentService : Service() {
      */
     private suspend fun captureCleanScreenFrame(): String? {
         val orb = overlayView
-        if (orb != null) {
+        if (orb != null && orb.visibility == android.view.View.VISIBLE) {
             orb.visibility = android.view.View.INVISIBLE
             delay(110L)
         }
         return try {
             ScreenCaptureManager.captureScreenJpegBase64(applicationContext)
         } finally {
-            if (orb != null) {
+            if (orb != null && !isForegroundAppOwningMic) {
                 orb.visibility = android.view.View.VISIBLE
             }
         }
@@ -661,7 +871,11 @@ class VoiceAgentService : Service() {
     private fun speakReply(text: String, autoRelisten: Boolean) {
         val clean = TtsManager.stripMarkdownForSpeech(text)
         if (clean.isBlank()) {
-            setVoiceState(OrbVoiceState.IDLE)
+            if (autoRelisten) {
+                scheduleBackgroundRelisten(350L)
+            } else {
+                setVoiceState(OrbVoiceState.IDLE)
+            }
             return
         }
         setVoiceState(OrbVoiceState.SPEAKING)
@@ -669,8 +883,8 @@ class VoiceAgentService : Service() {
             messageId = "jarvis_bg_${System.currentTimeMillis()}",
             rawMarkdown = clean
         ) {
-            if (autoRelisten && AgentStateHub.isServiceRunning.value) {
-                startListeningInternal()
+            if (autoRelisten && isContinuousCallActive && !isForegroundAppOwningMic && AgentStateHub.isServiceRunning.value) {
+                scheduleBackgroundRelisten(340L)
             } else {
                 setVoiceState(OrbVoiceState.IDLE)
             }

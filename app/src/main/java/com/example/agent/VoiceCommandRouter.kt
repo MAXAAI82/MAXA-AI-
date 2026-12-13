@@ -22,11 +22,12 @@ data class ParsedAgentReply(
 data class ActionExecutionResult(
     val executed: Boolean,
     val summary: String,
-    val needsAccessibility: Boolean = false
+    val needsAccessibility: Boolean = false,
+    val pendingYouTubeQuery: String? = null
 )
 
 /**
- * Voice Command Router & Structured JSON Action Parser for Nexus AI Jarvis Mode.
+ * Voice Command Router & Structured JSON Action Parser for MAXA AI Jarvis Mode.
  *
  * Instructs Gemini to output compact JSON action tags alongside its warm human-like reply,
  * strips all JSON tags cleanly before TTS / UI display, and executes real Android system actions
@@ -38,7 +39,7 @@ object VoiceCommandRouter {
         "ANDROID SYSTEM AGENT CAPABILITIES (JARVIS MODE):\n" +
             "You can control the user's Android phone hands-free whenever they explicitly ask you to perform a device action. " +
             "When the user asks for one of the actions below, reply warmly and naturally in their language (Hindi, Hinglish, or English) in 1-2 short sentences AND append ONE compact JSON tag at the very end wrapped inside <NEXUS_ACTION>...</NEXUS_ACTION>:\n" +
-            "- Play song/video on YouTube: <NEXUS_ACTION>{\"action\":\"PLAY_YOUTUBE\",\"query\":\"exact song or video name\"}</NEXUS_ACTION>\n" +
+            "- Play song/video on YouTube (put ONLY the clean song/artist/video title in query, e.g. \"Sidhu Moose Wala song\" or \"Kesariya\"): <NEXUS_ACTION>{\"action\":\"PLAY_YOUTUBE\",\"query\":\"clean song or video title\"}</NEXUS_ACTION>\n" +
             "- Open any Android app: <NEXUS_ACTION>{\"action\":\"OPEN_APP\",\"app\":\"app name\"}</NEXUS_ACTION>\n" +
             "- Tap/click a button or text on screen: <NEXUS_ACTION>{\"action\":\"CLICK_TEXT\",\"target\":\"button or text label\"}</NEXUS_ACTION>\n" +
             "- Scroll screen (down, up, left, right): <NEXUS_ACTION>{\"action\":\"SCROLL\",\"direction\":\"down\"}</NEXUS_ACTION>\n" +
@@ -63,7 +64,7 @@ object VoiceCommandRouter {
     )
 
     /**
-     * Proactively detects Hindi, Hinglish, and English queries asking Nexus AI to look at,
+     * Proactively detects Hindi, Hinglish, and English queries asking MAXA AI to look at,
      * read, solve, or explain what is currently displayed on the user's phone screen.
      */
     fun isScreenVisionQuery(rawInput: String): Boolean {
@@ -109,6 +110,58 @@ object VoiceCommandRouter {
     }
 
     /**
+     * Fallback detector for direct Hindi/Hinglish/English YouTube music/video play requests
+     * in case Gemini replies conversationally without attaching a <NEXUS_ACTION> tag.
+     */
+    fun detectDirectYouTubePlayIntent(rawInput: String): AgentAction.PlayYouTube? {
+        val text = rawInput.trim()
+        val lower = text.lowercase()
+        if (lower.length < 4) return null
+
+        val explicitYouTube = Regex(
+            "(?:youtube\\s+(?:par|pe|mein|me)|on\\s+youtube)\\s+(.+?)(?:\\s+(?:chala\\s*do|chalao|baja\\s*do|bajao|play\\s*karo|play\\s*kar\\s*do|sunao))?$",
+            RegexOption.IGNORE_CASE
+        )
+        explicitYouTube.find(text)?.groupValues?.getOrNull(1)?.let { match ->
+            val cleaned = NexusAccessibilityService.sanitizeYouTubeQuery(match)
+            if (cleaned.length >= 2) return AgentAction.PlayYouTube(cleaned)
+        }
+
+        val playOnYouTube = Regex(
+            "^(?:please\\s+)?(?:play|chala\\s*do|chalao|baja\\s*do|sunao)\\s+(.+?)\\s+(?:on\\s+youtube|youtube\\s+(?:par|pe|mein|me))$",
+            RegexOption.IGNORE_CASE
+        )
+        playOnYouTube.find(text)?.groupValues?.getOrNull(1)?.let { match ->
+            val cleaned = NexusAccessibilityService.sanitizeYouTubeQuery(match)
+            if (cleaned.length >= 2) return AgentAction.PlayYouTube(cleaned)
+        }
+
+        val hinglishSongPlay = Regex(
+            "^(.+?)\\s+(?:ka\\s+gana|ka\\s+gaana|ka\\s+song|ke\\s+gane|ke\\s+gaane|song|gana|gaana|video)\\s+(?:chala\\s*do|chalao|baja\\s*do|bajao|sunao|play\\s*karo|play\\s*kar\\s*do|laga\\s*do)$",
+            RegexOption.IGNORE_CASE
+        )
+        hinglishSongPlay.find(text)?.groupValues?.getOrNull(1)?.let { match ->
+            val cleaned = NexusAccessibilityService.sanitizeYouTubeQuery(match)
+            if (cleaned.length >= 2) return AgentAction.PlayYouTube("$cleaned song")
+        }
+
+        val directPlaySong = Regex(
+            "^(?:play|baja\\s*do|chala\\s*do|sunao)\\s+(?:song|gana|gaana|music|video)?\\s*(.+)$",
+            RegexOption.IGNORE_CASE
+        )
+        if (lower.contains("song") || lower.contains("gana") || lower.contains("gaana") ||
+            lower.contains("music") || lower.contains("youtube")
+        ) {
+            directPlaySong.find(text)?.groupValues?.getOrNull(1)?.let { match ->
+                val cleaned = NexusAccessibilityService.sanitizeYouTubeQuery(match)
+                if (cleaned.length >= 2) return AgentAction.PlayYouTube(cleaned)
+            }
+        }
+
+        return null
+    }
+
+    /**
      * Parses Gemini's raw reply, extracting any structured JSON actions while producing
      * spotless, human-ready spoken/chat text with all tags removed.
      */
@@ -128,7 +181,6 @@ object VoiceCommandRouter {
         extractMatches(fencedJsonActionRegex, 1)
         extractMatches(bareJsonActionRegex, 0)
 
-        // Collapse excessive whitespace after stripping action tags
         val finalText = cleaned
             .replace(Regex("[ \\t]{2,}"), " ")
             .replace(Regex("\\n{3,}"), "\n\n")
@@ -147,7 +199,8 @@ object VoiceCommandRouter {
             when (obj.optString("action", "").trim().uppercase()) {
                 "PLAY_YOUTUBE" -> {
                     val query = obj.optString("query").ifBlank { obj.optString("target") }.trim()
-                    if (query.isNotEmpty()) AgentAction.PlayYouTube(query) else null
+                    val cleanQuery = NexusAccessibilityService.sanitizeYouTubeQuery(query)
+                    if (cleanQuery.isNotEmpty()) AgentAction.PlayYouTube(cleanQuery) else null
                 }
 
                 "READ_SCREEN" -> AgentAction.ReadScreen(obj.optString("question", "").trim())
@@ -187,24 +240,45 @@ object VoiceCommandRouter {
     /**
      * Executes a parsed [AgentAction] on the Android device using [NexusAccessibilityService]
      * and Android Intents.
+     *
+     * When [requireAccessibilityForYouTubeAutoPlay] is true and Accessibility is not enabled,
+     * returns `needsAccessibility = true` BEFORE leaving the app so MAXA AI can display the
+     * one-tap Accessibility setup prompt directly to the user.
      */
-    fun executeAction(context: Context, action: AgentAction): ActionExecutionResult {
+    fun executeAction(
+        context: Context,
+        action: AgentAction,
+        requireAccessibilityForYouTubeAutoPlay: Boolean = false
+    ): ActionExecutionResult {
         val accessibility = NexusAccessibilityService.instance
 
         return when (action) {
             is AgentAction.PlayYouTube -> {
-                val launched = NexusAccessibilityService.launchYouTubeSearchAndAutoPlay(context, action.query)
+                val cleanQuery = NexusAccessibilityService.sanitizeYouTubeQuery(action.query)
+                if (accessibility == null && requireAccessibilityForYouTubeAutoPlay) {
+                    val msg = "Enable MAXA AI Accessibility to auto-play \"$cleanQuery\" on YouTube hands-free."
+                    AgentStateHub.updateLastActionSummary(msg)
+                    return ActionExecutionResult(
+                        executed = false,
+                        summary = msg,
+                        needsAccessibility = true,
+                        pendingYouTubeQuery = cleanQuery
+                    )
+                }
+
+                val launched = NexusAccessibilityService.launchYouTubeSearchAndAutoPlay(context, cleanQuery)
                 if (launched) {
                     val msg = if (accessibility != null) {
-                        "Playing \"${action.query}\" on YouTube"
+                        "Playing \"$cleanQuery\" on YouTube"
                     } else {
-                        "Opened YouTube search for \"${action.query}\" (enable Accessibility for auto-click)"
+                        "Opened YouTube search for \"$cleanQuery\" (enable Accessibility for auto-play)"
                     }
                     AgentStateHub.updateLastActionSummary(msg)
                     ActionExecutionResult(
                         executed = true,
                         summary = msg,
-                        needsAccessibility = accessibility == null
+                        needsAccessibility = accessibility == null,
+                        pendingYouTubeQuery = if (accessibility == null) cleanQuery else null
                     )
                 } else {
                     ActionExecutionResult(false, "Couldn't open YouTube on this device.")
@@ -267,7 +341,7 @@ object VoiceCommandRouter {
                 if (accessibility == null) {
                     ActionExecutionResult(
                         executed = false,
-                        summary = "Enable MAXA AI Accessibility Service to press Back.",
+                        summary = "Enable MAXA AI Accessibility Service to press Back hands-free.",
                         needsAccessibility = true
                     )
                 } else {
@@ -282,7 +356,7 @@ object VoiceCommandRouter {
                 if (accessibility == null) {
                     ActionExecutionResult(
                         executed = false,
-                        summary = "Enable MAXA AI Accessibility Service to go Home.",
+                        summary = "Enable MAXA AI Accessibility Service to go Home hands-free.",
                         needsAccessibility = true
                     )
                 } else {
@@ -294,7 +368,6 @@ object VoiceCommandRouter {
             }
 
             is AgentAction.ReadScreen -> {
-                // Handled upstream by Live Screen Vision flow
                 ActionExecutionResult(true, "Reading current screen")
             }
         }

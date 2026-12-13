@@ -33,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -65,9 +66,9 @@ import com.example.voice.VoiceInputLanguage
 /**
  * Full-screen interactive Live Voice AI Stage (Gemini Live / ChatGPT Voice style).
  *
- * Features the expanded, voice-reactive 3D Holographic Orb centerpiece with real-time
- * Listening / Thinking / Speaking states, 3D glassmorphic language pills, status pill,
- * live captions, and a tactile 3D End Call button to return to normal text chat.
+ * Connected directly to [com.example.agent.VoiceAgentService] so switching to YouTube,
+ * WhatsApp, or the Home screen seamlessly activates the draggable 3D floating mini-orb
+ * and keeps MAXA AI listening, talking, and executing commands in the background.
  */
 @Composable
 fun LiveVoiceStage(
@@ -76,7 +77,10 @@ fun LiveVoiceStage(
     userTranscript: String,
     aiSubtitle: String,
     selectedLanguage: VoiceInputLanguage,
+    hasOverlayPermission: Boolean,
+    isBackgroundServiceActive: Boolean,
     onSelectLanguage: (VoiceInputLanguage) -> Unit,
+    onRequestOverlayPermission: () -> Unit,
     onOrbTapped: () -> Unit,
     onEndCall: () -> Unit,
     modifier: Modifier = Modifier
@@ -120,27 +124,90 @@ fun LiveVoiceStage(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // Top 3D glassmorphic language selector pills (Auto/Hinglish, Hindi, English)
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            // Top Controls: Language selector pills + Background Floating 3D Orb Status/Enable Pill
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.padding(top = 4.dp)
             ) {
-                VoiceInputLanguage.entries.forEach { lang ->
-                    val isSelected = lang == selectedLanguage
-                    Tactile3DPillButton(
-                        onClick = { onSelectLanguage(lang) },
-                        style = if (isSelected) Glass3DButtonStyle.PrimaryCyan else Glass3DButtonStyle.ObsidianGlass,
-                        cornerRadius = 20.dp,
-                        minHeight = 36.dp,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
-                        modifier = Modifier.testTag("live_voice_lang_${lang.name.lowercase()}")
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    VoiceInputLanguage.entries.forEach { lang ->
+                        val isSelected = lang == selectedLanguage
+                        Tactile3DPillButton(
+                            onClick = { onSelectLanguage(lang) },
+                            style = if (isSelected) Glass3DButtonStyle.PrimaryCyan else Glass3DButtonStyle.ObsidianGlass,
+                            cornerRadius = 20.dp,
+                            minHeight = 36.dp,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+                            modifier = Modifier.testTag("live_voice_lang_${lang.name.lowercase()}")
+                        ) {
+                            Text(
+                                text = lang.shortLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isSelected) Color.White else TextSecondary,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
+                    }
+                }
+
+                if (hasOverlayPermission && isBackgroundServiceActive) {
+                    Glass3DSurface(
+                        shape = RoundedCornerShape(18.dp),
+                        cornerRadius = 18.dp,
+                        backgroundBrush = Brush.verticalGradient(
+                            listOf(Color(0xFF0E2924), Color(0xFF0A1B19))
+                        ),
+                        borderBrush = Brush.verticalGradient(
+                            listOf(StatusEmerald.copy(alpha = 0.65f), StatusEmerald.copy(alpha = 0.22f))
+                        ),
+                        shadowElevation = 6.dp,
+                        shadowColor = StatusEmerald,
+                        modifier = Modifier.testTag("live_voice_bg_orb_ready_badge")
                     ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Layers,
+                                contentDescription = null,
+                                tint = StatusEmerald,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Floating 3D Orb Ready • Switch apps anytime",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StatusEmerald,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                } else if (!hasOverlayPermission) {
+                    Tactile3DPillButton(
+                        onClick = onRequestOverlayPermission,
+                        style = Glass3DButtonStyle.ObsidianGlass,
+                        cornerRadius = 18.dp,
+                        minHeight = 36.dp,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("live_voice_enable_floating_orb_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Layers,
+                            contentDescription = null,
+                            tint = CyanBright,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(7.dp))
                         Text(
-                            text = lang.shortLabel,
+                            text = "Enable Floating 3D Orb Over Apps",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (isSelected) Color.White else TextSecondary,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                            color = CyanBright,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }

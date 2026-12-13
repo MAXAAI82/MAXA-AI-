@@ -162,7 +162,9 @@ object GoogleAuthHelper {
             if (firebaseUser != null) {
                 GoogleSignInOutcome.Success(firebaseUser.toAuthUserInfo())
             } else {
-                GoogleSignInOutcome.FallbackToGuest("$primaryFailureSummary Continuing in Guest mode.")
+                GoogleSignInOutcome.Error(
+                    "$primaryFailureSummary You can tap \"Continue as Guest\" below to start immediately."
+                )
             }
         } catch (e: CancellationException) {
             throw e
@@ -173,7 +175,9 @@ object GoogleAuthHelper {
                 GoogleSignInOutcome.Cancelled
             } else {
                 Log.e(TAG, "Firebase Auth OAuth fallback failed ($code)", e)
-                GoogleSignInOutcome.FallbackToGuest("$primaryFailureSummary Continuing in Guest mode.")
+                GoogleSignInOutcome.Error(
+                    "$primaryFailureSummary You can tap \"Continue as Guest\" below to start immediately."
+                )
             }
         } catch (e: Exception) {
             val msg = e.localizedMessage.orEmpty()
@@ -184,7 +188,9 @@ object GoogleAuthHelper {
                 GoogleSignInOutcome.Cancelled
             } else {
                 Log.e(TAG, "Firebase Auth OAuth fallback failed", e)
-                GoogleSignInOutcome.FallbackToGuest("$primaryFailureSummary Continuing in Guest mode.")
+                GoogleSignInOutcome.Error(
+                    "$primaryFailureSummary You can tap \"Continue as Guest\" below to start immediately."
+                )
             }
         }
     }
@@ -203,11 +209,11 @@ object GoogleAuthHelper {
                 raw.contains("client id") ||
                 raw.contains("invalid_client") ||
                 raw.contains("cannot find a matching credential") -> {
-                "Google Sign-In failed: missing SHA-1 fingerprint or Web Client ID in Firebase."
+                "Google Sign-In requires this APK's SHA-1 fingerprint & Web Client ID in Firebase Console."
             }
 
             error is NoCredentialException -> {
-                "Google Sign-In failed: no Google account or SHA-1/Web Client ID mismatch."
+                "No matching Google credential found (check device Google account or Firebase SHA-1 / Web Client ID)."
             }
 
             else -> {

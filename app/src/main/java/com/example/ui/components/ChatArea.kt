@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -138,10 +139,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.agent.AgentStateHub
+import com.example.agent.NexusAccessibilityService
+import com.example.agent.VoiceAgentService
 import com.example.data.local.ChatMessageEntity
 import com.example.model.AssistantMode
 import com.example.ui.theme.AiBubbleBg
@@ -207,6 +213,7 @@ fun ChatMainArea(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val clipboard = LocalClipboardManager.current
     val focusManager = LocalFocusManager.current
 
@@ -216,6 +223,8 @@ fun ChatMainArea(
     var previewImage by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var pendingExportText by remember { mutableStateOf<String?>(null) }
     val isJarvisRunning by AgentStateHub.isServiceRunning.collectAsStateWithLifecycle()
+    val accessibilityPrompt by AgentStateHub.accessibilityPrompt.collectAsStateWithLifecycle()
+    var hasOverlayPermission by remember { mutableStateOf(AgentStateHub.canDrawOverlays(context)) }
 
     // Voice Speech-to-Text state (Hindi / Hinglish / English)
     var isListening by remember { mutableStateOf(false) }
@@ -452,6 +461,68 @@ fun ChatMainArea(
         partialVoiceText = ""
     }
 
+    // Seamless Foreground <-> Background Floating 3D Orb Voice Handoff + Permission Refresh
+    val latestVoiceLanguage by rememberUpdatedState(voiceLanguage)
+    DisposableEffect(lifecycleOwner, speechRecognizer) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    if (latestIsLiveVoice) {
+                        // Release in-app SpeechRecognizer and immediately hand continuous listening
+                        // to the persistent VoiceAgentService + floating 3D mini-orb over other apps!
+                        try {
+                            speechRecognizer?.cancel()
+                        } catch (_: Exception) {
+                        }
+                        isListening = false
+                        liveAudioLevel = 0f
+                        VoiceAgentService.handoffToBackground(
+                            context = context,
+                            languageTag = latestVoiceLanguage.bcp47Tag
+                        )
+                    }
+                }
+
+                Lifecycle.Event.ON_RESUME -> {
+                    hasOverlayPermission = AgentStateHub.canDrawOverlays(context)
+                    val isAccNowEnabled = AgentStateHub.isAccessibilityEnabled(context)
+                    val pendingPrompt = AgentStateHub.accessibilityPrompt.value
+                    if (isAccNowEnabled && pendingPrompt != null) {
+                        AgentStateHub.dismissAccessibilityPrompt()
+                        val pendingQuery = pendingPrompt.pendingYouTubeQuery
+                        if (!pendingQuery.isNullOrBlank()) {
+                            NexusAccessibilityService.launchYouTubeSearchAndAutoPlay(context, pendingQuery)
+                            onPostNotice("Accessibility active! Playing \"$pendingQuery\" on YouTube…")
+                        } else {
+                            onPostNotice("MAXA AI Accessibility is now active!")
+                        }
+                    }
+
+                    if (latestIsLiveVoice) {
+                        // Take mic ownership cleanly back into foreground LiveVoiceStage
+                        VoiceAgentService.pauseBackgroundMic(context)
+                        if (hasOverlayPermission && AgentStateHub.isServiceRunning.value) {
+                            val refreshIntent = Intent(context, VoiceAgentService::class.java).apply {
+                                action = VoiceAgentService.ACTION_REFRESH_OVERLAY
+                            }
+                            try {
+                                context.startService(refreshIntent)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        if (latestLiveVoiceState == OrbVoiceState.LISTENING) {
+                            latestOnScheduleRelisten(320L)
+                        }
+                    }
+                }
+
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     // Automatically manage continuous hands-free microphone cycles in Live Voice Mode
     LaunchedEffect(isLiveVoiceMode, liveVoiceState, liveListenEpoch, voiceLanguage) {
         if (isLiveVoiceMode && liveVoiceState == OrbVoiceState.LISTENING && liveListenEpoch > 0L) {
@@ -582,10 +653,23 @@ fun ChatMainArea(
                         userTranscript = liveUserTranscript,
                         aiSubtitle = liveAiSubtitle,
                         selectedLanguage = voiceLanguage,
+                        hasOverlayPermission = hasOverlayPermission,
+                        isBackgroundServiceActive = isJarvisRunning,
                         onSelectLanguage = { newLang ->
                             voiceLanguage = newLang
                             if (liveVoiceState == OrbVoiceState.LISTENING) {
                                 onScheduleLiveVoiceRelisten(100L)
+                            }
+                        },
+                        onRequestOverlayPermission = {
+                            try {
+                                val intent = Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${context.packageName}")
+                                )
+                                context.startActivity(intent)
+                            } catch (_: Exception) {
+                                onPostNotice("Open Settings → Display over other apps → MAXA AI.")
                             }
                         },
                         onOrbTapped = {
@@ -765,6 +849,99 @@ fun ChatMainArea(
             onDismiss = { showJarvisDialog = false },
             onPostNotice = onPostNotice
         )
+    }
+
+    // One-Tap Accessibility Enable Prompt when a hands-free command (e.g., YouTube Auto-Play) is triggered
+    accessibilityPrompt?.let { promptReq ->
+        Glass3DDialog(
+            onDismissRequest = { AgentStateHub.dismissAccessibilityPrompt() },
+            accentColor = CyanBright,
+            modifier = Modifier.testTag("accessibility_enable_prompt_dialog")
+        ) {
+            Text(
+                text = "Enable Hands-Free Automation",
+                style = MaterialTheme.typography.titleLarge,
+                color = TextPrimary
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = promptReq.reason,
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Tap below → Installed Apps → MAXA AI System Agent → Turn ON. Once enabled, MAXA AI will automatically click and play videos hands-free.",
+                style = MaterialTheme.typography.bodySmall,
+                color = CyanBright.copy(alpha = 0.9f)
+            )
+            Spacer(Modifier.height(20.dp))
+            Tactile3DPillButton(
+                onClick = {
+                    val opened = NexusAccessibilityService.openAccessibilitySettings(context)
+                    if (!opened) {
+                        onPostNotice("Could not open Accessibility Settings.")
+                    }
+                },
+                style = Glass3DButtonStyle.PrimaryCyan,
+                cornerRadius = 18.dp,
+                minHeight = 48.dp,
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("prompt_open_accessibility_button")
+            ) {
+                Text(
+                    text = "Enable MAXA AI Accessibility",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.White
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (!promptReq.pendingYouTubeQuery.isNullOrBlank()) {
+                    Tactile3DPillButton(
+                        onClick = {
+                            val q = promptReq.pendingYouTubeQuery
+                            AgentStateHub.dismissAccessibilityPrompt()
+                            NexusAccessibilityService.launchYouTubeSearchAndAutoPlay(context, q)
+                        },
+                        style = Glass3DButtonStyle.ObsidianGlass,
+                        cornerRadius = 18.dp,
+                        minHeight = 44.dp,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("prompt_open_youtube_manual_button")
+                    ) {
+                        Text(
+                            text = "Open YouTube",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = CyanBright
+                        )
+                    }
+                }
+                Tactile3DPillButton(
+                    onClick = { AgentStateHub.dismissAccessibilityPrompt() },
+                    style = Glass3DButtonStyle.ObsidianGlass,
+                    cornerRadius = 18.dp,
+                    minHeight = 44.dp,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("prompt_dismiss_accessibility_button")
+                ) {
+                    Text(
+                        text = stringResource(R.string.action_cancel),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSecondary
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1377,7 +1554,7 @@ private fun AssistantMessageBubble(
                             isGeneratingImage -> "Generating Image…"
                             isStreaming -> stringResource(R.string.status_generating)
                             isSpeaking -> "Speaking aloud…"
-                            !imagePath.isNullOrBlank() -> "Generated • ${AssistantMode.IMAGE_GENERATION_MODEL_ID}"
+                            !imagePath.isNullOrBlank() -> "MAXA AI • Image Studio"
                             else -> stringResource(R.string.app_name)
                         },
                         style = MaterialTheme.typography.labelMedium,
