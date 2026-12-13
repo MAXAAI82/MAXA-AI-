@@ -1,5 +1,6 @@
 package com.example.network
 
+import com.example.agent.ImageIntentRouter
 import com.example.agent.VoiceCommandRouter
 import com.example.data.local.ApiKeyEntity
 import com.example.data.local.ChatImageManager
@@ -134,6 +135,8 @@ class GeminiApiEngine(
             } else {
                 append(mode.systemDirective)
             }
+            append("\n\n")
+            append(ImageIntentRouter.IMAGE_CAPABILITY_SYSTEM_OVERRIDE)
             append("\n\n")
             append(VoiceCommandRouter.JARVIS_ACTION_DIRECTIVE)
         }
@@ -397,6 +400,8 @@ class GeminiApiEngine(
                 append("\n\n")
             }
             append(AssistantMode.LIVE_VOICE_DIRECTIVE)
+            append("\n\n")
+            append(ImageIntentRouter.IMAGE_CAPABILITY_SYSTEM_OVERRIDE)
             append("\n\n")
             append(VoiceCommandRouter.JARVIS_ACTION_DIRECTIVE)
         }
@@ -737,14 +742,14 @@ class GeminiApiEngine(
     private fun buildCleanImagePrompt(rawPrompt: String, hasReferenceImage: Boolean): String {
         val trimmed = rawPrompt.trim()
         if (hasReferenceImage) {
-            return "Edit or redesign the attached image according to this request and output the resulting image: $trimmed"
+            return "Edit or redesign the attached image according to this request and directly output the resulting image (do not reply with text only):\n$trimmed"
         }
         val lower = trimmed.lowercase()
-        val isLogoRequest = lower.contains("logo") || lower.contains("icon") || lower.contains("emblem")
+        val isLogoRequest = lower.contains("logo") || lower.contains("icon") || lower.contains("emblem") || lower.contains("लोगो")
         return if (isLogoRequest) {
-            "Generate a high-resolution, professional modern logo image with clean typography, balanced centered composition, and crisp studio polish for: $trimmed"
+            "Directly generate and output a high-resolution, professional modern logo image with crisp studio polish, balanced centered composition, and vibrant detail (do not reply with text only):\n$trimmed"
         } else {
-            "Generate a high-resolution, detailed visual image for: $trimmed"
+            "Directly generate and output a high-resolution, visually stunning image (do not reply with text only):\n$trimmed"
         }
     }
 

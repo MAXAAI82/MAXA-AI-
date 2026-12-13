@@ -375,9 +375,12 @@ object VoiceCommandRouter {
         extractMatches(fencedJsonActionRegex, 1)
         extractMatches(bareJsonActionRegex, 0)
 
+        // Strip any <MAXA_GENERATE_IMAGE> tags (complete or partial during SSE streaming)
+        cleaned = ImageIntentRouter.stripImageTag(cleaned)
+
         // Also strip any incomplete trailing tag during SSE streaming so raw tags never flash on screen
         cleaned = cleaned
-            .replace(Regex("<(?:NEXUS_ACTION|MAXA_MEMORY)[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("<(?:NEXUS_ACTION|MAXA_MEMORY|MAXA_GENERATE_IMAGE)[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
 
         val finalText = cleaned
             .replace(Regex("[ \\t]{2,}"), " ")

@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.agent.AgentAction
 import com.example.agent.AgentStateHub
+import com.example.agent.ImageIntentRouter
 import com.example.agent.NexusAccessibilityService
 import com.example.agent.ScreenCaptureManager
 import com.example.agent.VoiceAgentService
@@ -524,6 +525,16 @@ class MainViewModel(
         _liveAiSubtitle.value = ""
 
         generationJob = viewModelScope.launch {
+            val recentHistory = _activeSessionId.value
+                ?.let { chatRepository.getMessages(it) }
+                .orEmpty()
+            val imageDecision = ImageIntentRouter.detectImageIntent(
+                prompt = spoken,
+                attachedImagePath = null,
+                attachedImageMimeType = null,
+                recentMessages = recentHistory
+            )
+
             val sessionId = ensureActiveSession(AssistantMode.GENERAL, spoken)
 
             val userMsg = ChatMessageEntity(
@@ -543,7 +554,7 @@ class MainViewModel(
             chatRepository.addMessage(aiMsg)
 
             _isGenerating.value = true
-            _isGeneratingImage.value = false
+            _isGeneratingImage.value = imageDecision.shouldGenerateImage
             _streamingMessageId.value = aiMsg.id
             _streamingText.value = ""
 
@@ -552,78 +563,109 @@ class MainViewModel(
             var executedMediaLaunch = false
 
             try {
-                val appCtx = getApplication<Application>()
-                val isScreenQuery = VoiceCommandRouter.isScreenVisionQuery(spoken)
-
-                val result = if (isScreenQuery && (ScreenCaptureManager.isReady || NexusAccessibilityService.instance != null)) {
-                    val frameB64 = if (ScreenCaptureManager.isReady) {
-                        ScreenCaptureManager.captureScreenJpegBase64(appCtx)
-                    } else null
-                    val screenTree = NexusAccessibilityService.instance?.extractScreenContextText()
-                    geminiEngine.generateAgentReplyWithVision(
-                        userPrompt = spoken,
-                        screenJpegBase64 = frameB64,
-                        screenAccessibilityTree = screenTree
+                if (imageDecision.shouldGenerateImage) {
+                    val (reply, isErr) = runImageGenerationForMessage(
+                        aiMsgId = aiMsg.id,
+                        prompt = imageDecision.effectivePrompt,
+                        referenceImagePath = imageDecision.referenceImagePath,
+                        referenceMimeType = imageDecision.referenceMimeType,
+                        voiceFriendlyCaption = true
                     )
+                    finalReplyText = reply
+                    isErrorReply = isErr
                 } else {
-                    val history = chatRepository.getMessages(sessionId)
-                    geminiEngine.streamChatWithFailover(
-                        history = history,
-                        mode = AssistantMode.GENERAL,
-                        isVoiceMode = true,
-                        onChunk = { accumulated ->
-                            val cleanLive = VoiceCommandRouter.parseReply(accumulated).spokenText
-                            _streamingText.value = cleanLive
-                            if (_isLiveVoiceMode.value) {
-                                _liveAiSubtitle.value = TtsManager.stripMarkdownForSpeech(cleanLive)
+                    val appCtx = getApplication<Application>()
+                    val isScreenQuery = VoiceCommandRouter.isScreenVisionQuery(spoken)
+
+                    val result = if (isScreenQuery && (ScreenCaptureManager.isReady || NexusAccessibilityService.instance != null)) {
+                        val frameB64 = if (ScreenCaptureManager.isReady) {
+                            ScreenCaptureManager.captureScreenJpegBase64(appCtx)
+                        } else null
+                        val screenTree = NexusAccessibilityService.instance?.extractScreenContextText()
+                        geminiEngine.generateAgentReplyWithVision(
+                            userPrompt = spoken,
+                            screenJpegBase64 = frameB64,
+                            screenAccessibilityTree = screenTree
+                        )
+                    } else {
+                        val history = chatRepository.getMessages(sessionId)
+                        geminiEngine.streamChatWithFailover(
+                            history = history,
+                            mode = AssistantMode.GENERAL,
+                            isVoiceMode = true,
+                            onChunk = { accumulated ->
+                                val cleanLive = VoiceCommandRouter.parseReply(accumulated).spokenText
+                                _streamingText.value = cleanLive
+                                if (_isLiveVoiceMode.value) {
+                                    _liveAiSubtitle.value = TtsManager.stripMarkdownForSpeech(cleanLive)
+                                }
+                            }
+                        )
+                    }
+
+                    when (result) {
+                        is StreamResult.Success -> {
+                            val taggedImagePrompt = ImageIntentRouter.extractModelImageTagPrompt(result.fullText)
+                            val modelRefusedImage = ImageIntentRouter.looksLikeImageRefusal(result.fullText)
+                            if (taggedImagePrompt != null || modelRefusedImage) {
+                                _isGeneratingImage.value = true
+                                _streamingText.value = ""
+                                val fallbackPrompt = taggedImagePrompt
+                                    ?: ImageIntentRouter.buildContextualPrompt(spoken, recentHistory)
+                                val inheritedRef = resolveFallbackReferenceImage(spoken, null, null, recentHistory)
+                                val (reply, isErr) = runImageGenerationForMessage(
+                                    aiMsgId = aiMsg.id,
+                                    prompt = fallbackPrompt,
+                                    referenceImagePath = inheritedRef.first,
+                                    referenceMimeType = inheritedRef.second,
+                                    voiceFriendlyCaption = true
+                                )
+                                finalReplyText = reply
+                                isErrorReply = isErr
+                            } else {
+                                val parsed = VoiceCommandRouter.parseReply(result.fullText)
+                                VoiceCommandRouter.detectExplicitUserMemory(spoken)?.let { mem ->
+                                    memoryRepository.saveFact(mem.category, mem.fact)
+                                }
+                                for (mem in parsed.memories) {
+                                    memoryRepository.saveFact(mem.category, mem.fact)
+                                }
+                                val actionsToRun = if (parsed.actions.isEmpty()) {
+                                    listOfNotNull(VoiceCommandRouter.detectDirectDeviceAction(spoken))
+                                } else {
+                                    parsed.actions
+                                }
+                                val actionFeedback = executeParsedJarvisActions(actionsToRun)
+                                executedMediaLaunch = actionsToRun.any { it is AgentAction.PlayYouTube } &&
+                                    NexusAccessibilityService.instance != null
+                                finalReplyText = parsed.spokenText.ifBlank { actionFeedback.ifBlank { "Done." } }
+                                chatRepository.updateMessage(
+                                    messageId = aiMsg.id,
+                                    content = finalReplyText,
+                                    isError = false
+                                )
                             }
                         }
-                    )
-                }
 
-                when (result) {
-                    is StreamResult.Success -> {
-                        val parsed = VoiceCommandRouter.parseReply(result.fullText)
-                        VoiceCommandRouter.detectExplicitUserMemory(spoken)?.let { mem ->
-                            memoryRepository.saveFact(mem.category, mem.fact)
+                        StreamResult.NoActiveKeys -> {
+                            finalReplyText = CONFIGURING_NOTICE
+                            isErrorReply = true
+                            chatRepository.updateMessage(
+                                messageId = aiMsg.id,
+                                content = CONFIGURING_NOTICE,
+                                isError = true
+                            )
                         }
-                        for (mem in parsed.memories) {
-                            memoryRepository.saveFact(mem.category, mem.fact)
-                        }
-                        val actionsToRun = if (parsed.actions.isEmpty()) {
-                            listOfNotNull(VoiceCommandRouter.detectDirectDeviceAction(spoken))
-                        } else {
-                            parsed.actions
-                        }
-                        val actionFeedback = executeParsedJarvisActions(actionsToRun)
-                        executedMediaLaunch = actionsToRun.any { it is AgentAction.PlayYouTube } &&
-                            NexusAccessibilityService.instance != null
-                        finalReplyText = parsed.spokenText.ifBlank { actionFeedback.ifBlank { "Done." } }
-                        chatRepository.updateMessage(
-                            messageId = aiMsg.id,
-                            content = finalReplyText,
-                            isError = false
-                        )
-                    }
 
-                    StreamResult.NoActiveKeys -> {
-                        finalReplyText = CONFIGURING_NOTICE
-                        isErrorReply = true
-                        chatRepository.updateMessage(
-                            messageId = aiMsg.id,
-                            content = CONFIGURING_NOTICE,
-                            isError = true
-                        )
-                    }
-
-                    is StreamResult.AllKeysFailed -> {
-                        finalReplyText = "Sorry, I couldn't connect right now. Please try again in a moment."
-                        isErrorReply = true
-                        chatRepository.updateMessage(
-                            messageId = aiMsg.id,
-                            content = finalReplyText,
-                            isError = true
-                        )
+                        is StreamResult.AllKeysFailed -> {
+                            finalReplyText = "Sorry, I couldn't connect right now. Please try again in a moment."
+                            isErrorReply = true
+                            chatRepository.updateMessage(
+                                messageId = aiMsg.id,
+                                content = finalReplyText,
+                                isError = true
+                            )
+                        }
                     }
                 }
             } catch (_: CancellationException) {
@@ -633,6 +675,7 @@ class MainViewModel(
                 return@launch
             } finally {
                 _isGenerating.value = false
+                _isGeneratingImage.value = false
                 _streamingMessageId.value = null
                 _streamingText.value = ""
             }
@@ -777,9 +820,12 @@ class MainViewModel(
             if (lastUserIndex == -1) return@launch
 
             val lastUserMsg = allMessages[lastUserIndex]
-            val shouldGenerateImage = isImageGenerationIntent(
+            val priorHistory = allMessages.subList(0, lastUserIndex)
+            val imageDecision = ImageIntentRouter.detectImageIntent(
                 prompt = lastUserMsg.content,
-                hasAttachedImage = !lastUserMsg.imagePath.isNullOrBlank()
+                attachedImagePath = lastUserMsg.imagePath,
+                attachedImageMimeType = lastUserMsg.imageMimeType,
+                recentMessages = priorHistory
             )
             // Remove trailing AI responses after the last user message
             for (idx in (lastUserIndex + 1) until allMessages.size) {
@@ -797,50 +843,19 @@ class MainViewModel(
 
             generationStartedAtMs = System.currentTimeMillis()
             _isGenerating.value = true
-            _isGeneratingImage.value = shouldGenerateImage
+            _isGeneratingImage.value = imageDecision.shouldGenerateImage
             _streamingMessageId.value = aiMsg.id
             _streamingText.value = ""
 
             var lastAccumulated = ""
             try {
-                if (shouldGenerateImage) {
-                    val cleanImagePrompt = stripImageCommandPrefix(lastUserMsg.content)
-                    when (
-                        val imgResult = geminiEngine.generateImageWithFailover(
-                            prompt = cleanImagePrompt,
-                            referenceImagePath = lastUserMsg.imagePath,
-                            referenceMimeType = lastUserMsg.imageMimeType
-                        )
-                    ) {
-                        is ImageGenResult.Success -> {
-                            val caption = imgResult.caption.ifBlank {
-                                "Generated by **MAXA AI Image Studio**."
-                            }
-                            chatRepository.updateMessageWithImage(
-                                messageId = aiMsg.id,
-                                content = caption,
-                                imagePath = imgResult.imagePath,
-                                imageMimeType = imgResult.mimeType,
-                                isError = false
-                            )
-                        }
-
-                        ImageGenResult.NoActiveKeys -> {
-                            chatRepository.updateMessage(
-                                messageId = aiMsg.id,
-                                content = CONFIGURING_NOTICE,
-                                isError = true
-                            )
-                        }
-
-                        is ImageGenResult.AllKeysFailed -> {
-                            chatRepository.updateMessage(
-                                messageId = aiMsg.id,
-                                content = "Could not regenerate image right now: ${imgResult.summary}",
-                                isError = true
-                            )
-                        }
-                    }
+                if (imageDecision.shouldGenerateImage) {
+                    runImageGenerationForMessage(
+                        aiMsgId = aiMsg.id,
+                        prompt = imageDecision.effectivePrompt,
+                        referenceImagePath = imageDecision.referenceImagePath,
+                        referenceMimeType = imageDecision.referenceMimeType
+                    )
                 } else {
                     val history = chatRepository.getMessages(sessionId)
                         .filter { it.id != aiMsg.id }
@@ -849,17 +864,40 @@ class MainViewModel(
                             history = history,
                             mode = AssistantMode.GENERAL,
                             onChunk = { accumulated ->
-                                lastAccumulated = accumulated
-                                _streamingText.value = accumulated
+                                val cleanChunk = VoiceCommandRouter.parseReply(accumulated).spokenText
+                                lastAccumulated = cleanChunk
+                                _streamingText.value = cleanChunk
                             }
                         )
                     ) {
                         is StreamResult.Success -> {
-                            chatRepository.updateMessage(
-                                messageId = aiMsg.id,
-                                content = result.fullText,
-                                isError = false
-                            )
+                            val taggedImagePrompt = ImageIntentRouter.extractModelImageTagPrompt(result.fullText)
+                            val modelRefusedImage = ImageIntentRouter.looksLikeImageRefusal(result.fullText)
+                            if (taggedImagePrompt != null || modelRefusedImage) {
+                                _isGeneratingImage.value = true
+                                _streamingText.value = ""
+                                val fallbackPrompt = taggedImagePrompt
+                                    ?: ImageIntentRouter.buildContextualPrompt(lastUserMsg.content, priorHistory)
+                                val inheritedRef = resolveFallbackReferenceImage(
+                                    lastUserMsg.content,
+                                    lastUserMsg.imagePath,
+                                    lastUserMsg.imageMimeType,
+                                    priorHistory
+                                )
+                                runImageGenerationForMessage(
+                                    aiMsgId = aiMsg.id,
+                                    prompt = fallbackPrompt,
+                                    referenceImagePath = inheritedRef.first,
+                                    referenceMimeType = inheritedRef.second
+                                )
+                            } else {
+                                val parsed = VoiceCommandRouter.parseReply(result.fullText)
+                                chatRepository.updateMessage(
+                                    messageId = aiMsg.id,
+                                    content = parsed.spokenText.ifBlank { result.fullText },
+                                    isError = false
+                                )
+                            }
                         }
 
                         StreamResult.NoActiveKeys -> {
@@ -929,10 +967,6 @@ class MainViewModel(
         }
 
         val promptText = text.ifEmpty { "Analyze this image in detail." }
-        val shouldGenerateImage = isImageGenerationIntent(
-            prompt = promptText,
-            hasAttachedImage = attachedUri != null
-        )
 
         // Clear attachment preview immediately on send
         _pendingImageUri.value = null
@@ -943,6 +977,19 @@ class MainViewModel(
             } else {
                 null
             }
+
+            // Read recent conversation history BEFORE inserting the new turn so context-aware
+            // follow-ups like "tum bana kar do", "bana do", or "edit this" see prior logo/image discussion
+            val recentHistory = _activeSessionId.value
+                ?.let { chatRepository.getMessages(it) }
+                .orEmpty()
+
+            val imageDecision = ImageIntentRouter.detectImageIntent(
+                prompt = promptText,
+                attachedImagePath = savedAttachment?.filePath,
+                attachedImageMimeType = savedAttachment?.mimeType,
+                recentMessages = recentHistory
+            )
 
             val sessionId = ensureActiveSession(AssistantMode.GENERAL, promptText)
 
@@ -968,50 +1015,19 @@ class MainViewModel(
 
             generationStartedAtMs = System.currentTimeMillis()
             _isGenerating.value = true
-            _isGeneratingImage.value = shouldGenerateImage
+            _isGeneratingImage.value = imageDecision.shouldGenerateImage
             _streamingMessageId.value = aiMsg.id
             _streamingText.value = ""
 
             var lastAccumulated = ""
             try {
-                if (shouldGenerateImage) {
-                    val cleanImagePrompt = stripImageCommandPrefix(promptText)
-                    when (
-                        val imgResult = geminiEngine.generateImageWithFailover(
-                            prompt = cleanImagePrompt,
-                            referenceImagePath = savedAttachment?.filePath,
-                            referenceMimeType = savedAttachment?.mimeType
-                        )
-                    ) {
-                        is ImageGenResult.Success -> {
-                            val caption = imgResult.caption.ifBlank {
-                                "Generated by **MAXA AI Image Studio**."
-                            }
-                            chatRepository.updateMessageWithImage(
-                                messageId = aiMsg.id,
-                                content = caption,
-                                imagePath = imgResult.imagePath,
-                                imageMimeType = imgResult.mimeType,
-                                isError = false
-                            )
-                        }
-
-                        ImageGenResult.NoActiveKeys -> {
-                            chatRepository.updateMessage(
-                                messageId = aiMsg.id,
-                                content = CONFIGURING_NOTICE,
-                                isError = true
-                            )
-                        }
-
-                        is ImageGenResult.AllKeysFailed -> {
-                            chatRepository.updateMessage(
-                                messageId = aiMsg.id,
-                                content = "Could not generate image right now: ${imgResult.summary}",
-                                isError = true
-                            )
-                        }
-                    }
+                if (imageDecision.shouldGenerateImage) {
+                    runImageGenerationForMessage(
+                        aiMsgId = aiMsg.id,
+                        prompt = imageDecision.effectivePrompt,
+                        referenceImagePath = imageDecision.referenceImagePath,
+                        referenceMimeType = imageDecision.referenceMimeType
+                    )
                 } else {
                     val appCtx = getApplication<Application>()
                     val isScreenQuery = VoiceCommandRouter.isScreenVisionQuery(promptText)
@@ -1043,27 +1059,51 @@ class MainViewModel(
 
                     when (result) {
                         is StreamResult.Success -> {
-                            val parsed = VoiceCommandRouter.parseReply(result.fullText)
-                            VoiceCommandRouter.detectExplicitUserMemory(promptText)?.let { mem ->
-                                memoryRepository.saveFact(mem.category, mem.fact)
-                            }
-                            for (mem in parsed.memories) {
-                                memoryRepository.saveFact(mem.category, mem.fact)
-                            }
-                            val actionsToRun = if (parsed.actions.isEmpty()) {
-                                listOfNotNull(VoiceCommandRouter.detectDirectDeviceAction(promptText))
+                            // Second-layer anti-refusal safety net:
+                            // If Gemini emitted <MAXA_GENERATE_IMAGE> OR mistakenly claimed it cannot
+                            // generate/edit images, immediately invoke gemini-2.5-flash-image instead!
+                            val taggedImagePrompt = ImageIntentRouter.extractModelImageTagPrompt(result.fullText)
+                            val modelRefusedImage = ImageIntentRouter.looksLikeImageRefusal(result.fullText)
+                            if (taggedImagePrompt != null || modelRefusedImage) {
+                                _isGeneratingImage.value = true
+                                _streamingText.value = ""
+                                val fallbackPrompt = taggedImagePrompt
+                                    ?: ImageIntentRouter.buildContextualPrompt(promptText, recentHistory)
+                                val inheritedRef = resolveFallbackReferenceImage(
+                                    promptText,
+                                    savedAttachment?.filePath,
+                                    savedAttachment?.mimeType,
+                                    recentHistory
+                                )
+                                runImageGenerationForMessage(
+                                    aiMsgId = aiMsg.id,
+                                    prompt = fallbackPrompt,
+                                    referenceImagePath = inheritedRef.first,
+                                    referenceMimeType = inheritedRef.second
+                                )
                             } else {
-                                parsed.actions
-                            }
-                            val actionNote = executeParsedJarvisActions(actionsToRun)
-                            val cleanFinal = parsed.spokenText.ifBlank { actionNote.ifBlank { "Done." } }
-                            chatRepository.updateMessage(
-                                messageId = aiMsg.id,
-                                content = cleanFinal,
-                                isError = false
-                            )
-                            if (isScreenQuery && savedAttachment == null) {
-                                ttsManager.toggleSpeak(aiMsg.id, cleanFinal)
+                                val parsed = VoiceCommandRouter.parseReply(result.fullText)
+                                VoiceCommandRouter.detectExplicitUserMemory(promptText)?.let { mem ->
+                                    memoryRepository.saveFact(mem.category, mem.fact)
+                                }
+                                for (mem in parsed.memories) {
+                                    memoryRepository.saveFact(mem.category, mem.fact)
+                                }
+                                val actionsToRun = if (parsed.actions.isEmpty()) {
+                                    listOfNotNull(VoiceCommandRouter.detectDirectDeviceAction(promptText))
+                                } else {
+                                    parsed.actions
+                                }
+                                val actionNote = executeParsedJarvisActions(actionsToRun)
+                                val cleanFinal = parsed.spokenText.ifBlank { actionNote.ifBlank { "Done." } }
+                                chatRepository.updateMessage(
+                                    messageId = aiMsg.id,
+                                    content = cleanFinal,
+                                    isError = false
+                                )
+                                if (isScreenQuery && savedAttachment == null) {
+                                    ttsManager.toggleSpeak(aiMsg.id, cleanFinal)
+                                }
                             }
                         }
 
@@ -1120,69 +1160,79 @@ class MainViewModel(
     }
 
     /**
-     * Automatically detects when a user prompt is asking MAXA AI to generate, draw,
-     * design, or creatively edit an image/logo/poster (in English, Hindi, or Hinglish)
-     * so the unified chat seamlessly routes it to live Gemini / Imagen endpoints.
+     * Executes direct `gemini-2.5-flash-image:generateContent` image/logo generation or editing
+     * and persists the returned image into [aiMsgId] so it renders inside the chat bubble with
+     * the Save to Gallery button.
      */
-    private fun isImageGenerationIntent(prompt: String, hasAttachedImage: Boolean): Boolean {
-        val lower = prompt.trim().lowercase()
-        if (lower.isEmpty()) return false
-
-        // Explicit slash commands
-        if (lower.startsWith("/imagine ") || lower.startsWith("/image ") || lower.startsWith("/draw ") || lower.startsWith("/logo ")) {
-            return true
-        }
-
-        // Exclude coding, tutorial, or explanation prompts so they remain in chat/code responses
-        val codeOrQuestionExclusions = Regex(
-            "\\b(how\\s+to|explain|tutorial|python|kotlin|java|javascript|typescript|html|css|react|flutter|sql|script|code\\s+to|program\\s+to|algorithm|prompt\\s+for|describe\\s+this|analyze\\s+this|what\\s+is\\s+in)\\b"
-        )
-        if (codeOrQuestionExclusions.containsMatchIn(lower)) {
-            return false
-        }
-
-        // Direct English generation verbs + visual asset nouns
-        val englishImageGen = Regex(
-            "\\b(generate|create|draw|design|render|paint|sketch|illustrate|make)\\s+(me\\s+)?(a|an|some|the|this)?\\s*([a-z0-9-]+\\s+){0,5}(image|picture|photo|pic|artwork|art|logo|thumbnail|wallpaper|poster|banner|avatar|icon|illustration|portrait|mascot|drawing|painting|graphic|emblem|flyer|sticker)\\b"
-        )
-        if (englishImageGen.containsMatchIn(lower)) {
-            return true
-        }
-
-        // Hinglish / Hindi image & logo generation requests
-        // e.g., "logo bana kar do", "ek gaming logo banakar do", "poster bana do", "photo generate karo"
-        val hinglishImageGen = Regex(
-            "\\b(image|photo|picture|pic|logo|thumbnail|wallpaper|poster|banner|art|artwork|avatar|icon|drawing|painting|sticker|emblem|tasveer|chitra|dp)\\b.{0,32}\\b(banao|bana\\s*do|bana\\s*de|bana\\s*kar\\s*do|banakar\\s*do|bana\\s*ke\\s*do|banake\\s*do|bana\\s*kar\\s*de|banakar\\s*de|generate\\s*karo|generate\\s*kar\\s*do|create\\s*karo|create\\s*kar\\s*do|draw\\s*karo|design\\s*karo|design\\s*kar\\s*do|taiyar\\s*karo|nikal\\s*do|chahiye)\\b"
-        )
-        if (hinglishImageGen.containsMatchIn(lower)) {
-            return true
-        }
-
-        // Reverse Hinglish word order: "bana do ek gaming logo", "banao ek poster"
-        val reverseHinglishGen = Regex(
-            "\\b(banao|bana\\s*do|bana\\s*kar\\s*do|banakar\\s*do|bana\\s*ke\\s*do|design\\s*karo|generate\\s*karo)\\b.{0,28}\\b(image|photo|picture|pic|logo|thumbnail|wallpaper|poster|banner|art|avatar|icon|drawing|painting|emblem)\\b"
-        )
-        if (reverseHinglishGen.containsMatchIn(lower)) {
-            return true
-        }
-
-        // Creative image-to-image transformation & editing when the user attached a photo/logo
-        if (hasAttachedImage) {
-            val editWithImage = Regex(
-                "\\b(turn\\s+this|convert\\s+this|transform\\s+this|reimagine|stylize|redesign|recolor|enhance|upscale|make\\s+(this|it)|edit\\s+(this|it|photo|image|logo|picture)|remix\\s+(this|it)|change\\s+(the\\s+)?(background|color|colour|style|text|font|theme)|remove\\s+(the\\s+)?(background|bg|text|object)|add\\s+(a|an|some|neon|glow|3d|shadow|text|wings|fire|effect)|3d\\s+(banao|bana\\s*do|kar\\s*do|style|effect|look)|cartoon|anime|cyberpunk|neon|banao|bana\\s*do|bana\\s*kar\\s*do|banakar\\s*do|kar\\s*do|badal\\s*do|hata\\s*do|edit\\s*karo|edit\\s*kar\\s*do)\\b"
+    private suspend fun runImageGenerationForMessage(
+        aiMsgId: String,
+        prompt: String,
+        referenceImagePath: String?,
+        referenceMimeType: String?,
+        voiceFriendlyCaption: Boolean = false
+    ): Pair<String, Boolean> {
+        return when (
+            val imgResult = geminiEngine.generateImageWithFailover(
+                prompt = prompt,
+                referenceImagePath = referenceImagePath,
+                referenceMimeType = referenceMimeType
             )
-            if (editWithImage.containsMatchIn(lower)) {
-                return true
+        ) {
+            is ImageGenResult.Success -> {
+                val caption = imgResult.caption.ifBlank {
+                    if (voiceFriendlyCaption) {
+                        "Your image is ready! I've added it to the chat."
+                    } else {
+                        "Here is your image, created with **MAXA AI Image Studio**."
+                    }
+                }
+                chatRepository.updateMessageWithImage(
+                    messageId = aiMsgId,
+                    content = caption,
+                    imagePath = imgResult.imagePath,
+                    imageMimeType = imgResult.mimeType,
+                    isError = false
+                )
+                caption to false
+            }
+
+            ImageGenResult.NoActiveKeys -> {
+                chatRepository.updateMessage(
+                    messageId = aiMsgId,
+                    content = CONFIGURING_NOTICE,
+                    isError = true
+                )
+                CONFIGURING_NOTICE to true
+            }
+
+            is ImageGenResult.AllKeysFailed -> {
+                val errText = "Could not generate image right now: ${imgResult.summary}"
+                chatRepository.updateMessage(
+                    messageId = aiMsgId,
+                    content = errText,
+                    isError = true
+                )
+                errText to true
             }
         }
-
-        return false
     }
 
-    private fun stripImageCommandPrefix(prompt: String): String {
-        return prompt.trim()
-            .replace(Regex("^/(imagine|image|draw|logo)\\s+", RegexOption.IGNORE_CASE), "")
-            .ifBlank { prompt.trim() }
+    private fun resolveFallbackReferenceImage(
+        prompt: String,
+        attachedImagePath: String?,
+        attachedImageMimeType: String?,
+        recentMessages: List<ChatMessageEntity>
+    ): Pair<String?, String?> {
+        if (!attachedImagePath.isNullOrBlank()) {
+            return attachedImagePath to attachedImageMimeType
+        }
+        val mentionsEdit = Regex(
+            "(?:\\b(?:edit|remix|redesign|recolor|change|remove|add|this|it|isko|ise|background|color|colour|3d|badal|hata)\\b|एडिट|बदल)",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(prompt)
+        if (!mentionsEdit) return null to null
+        val latestImage = recentMessages.takeLast(5).lastOrNull { !it.imagePath.isNullOrBlank() }
+        return latestImage?.imagePath to latestImage?.imageMimeType
     }
 
     private suspend fun ensureActiveSession(mode: AssistantMode, firstPrompt: String): String {
