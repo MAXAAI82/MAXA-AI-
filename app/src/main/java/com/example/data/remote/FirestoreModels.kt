@@ -100,6 +100,35 @@ data class ChatMessageDoc(
     )
 }
 
+data class UserMemoryItem(
+    val id: String = "",
+    val userId: String = "",
+    val category: String = "fact",
+    val fact: String = "",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Keep
+@IgnoreExtraProperties
+data class UserMemoryDoc(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val category: String = "fact",
+    val fact: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun toModel(): UserMemoryItem = UserMemoryItem(
+        id = id,
+        userId = userId,
+        category = category.ifBlank { "fact" },
+        fact = fact.trim(),
+        createdAtMs = createdAt?.toDate()?.time ?: System.currentTimeMillis(),
+        updatedAtMs = updatedAt?.toDate()?.time ?: System.currentTimeMillis()
+    )
+}
+
 /**
  * Helper to serialize/deserialize `app_config/ai_settings` apiKeys array cleanly
  * with safe numeric coercion (`(map["field"] as? Number)?.toInt() ?: 0`).

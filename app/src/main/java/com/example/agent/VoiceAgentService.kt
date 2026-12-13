@@ -9,7 +9,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -19,8 +21,12 @@ import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.example.MainActivity
@@ -57,6 +63,9 @@ class VoiceAgentService : Service() {
 
     private var overlayView: FloatingOrbView? = null
     private var overlayParams: WindowManager.LayoutParams? = null
+    private var quickMenuView: LinearLayout? = null
+    private var quickMenuParams: WindowManager.LayoutParams? = null
+    private var isQuickMenuVisible = false
     private var speechRecognizer: SpeechRecognizer? = null
 
     private var activeVoiceState: OrbVoiceState = OrbVoiceState.IDLE
@@ -83,6 +92,7 @@ class VoiceAgentService : Service() {
         const val ACTION_HANDOFF_BACKGROUND = "com.example.agent.ACTION_HANDOFF_BACKGROUND"
         const val ACTION_PAUSE_BACKGROUND_MIC = "com.example.agent.ACTION_PAUSE_BACKGROUND_MIC"
         const val ACTION_END_LIVE_CALL = "com.example.agent.ACTION_END_LIVE_CALL"
+        const val ACTION_TRIGGER_SCREEN_VISION = "com.example.agent.ACTION_TRIGGER_SCREEN_VISION"
 
         const val EXTRA_PROJECTION_RESULT_CODE = "extra_projection_result_code"
         const val EXTRA_PROJECTION_DATA = "extra_projection_data"
@@ -185,7 +195,12 @@ class VoiceAgentService : Service() {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         ttsManager = TtsManager(applicationContext)
         val adminRepo = AgentStateHub.getOrCreateAdminRepository(applicationContext)
-        geminiEngine = GeminiApiEngine(adminRepo, ChatImageManager(applicationContext))
+        val memoryRepo = AgentStateHub.getOrCreateMemoryRepository(applicationContext)
+        geminiEngine = GeminiApiEngine(
+            adminRepository = adminRepo,
+            imageManager = ChatImageManager(applicationContext),
+            memoryPromptProvider = { memoryRepo.buildPromptMemoryBlock() }
+        )
 
         createNotificationChannel()
         initSpeechRecognizer()
@@ -256,6 +271,16 @@ class VoiceAgentService : Service() {
                 AgentStateHub.setServiceRunning(true)
                 ensureOverlayAttached()
                 setOverlayVisibility(visible = !isForegroundAppOwningMic)
+                return START_STICKY
+            }
+
+            ACTION_TRIGGER_SCREEN_VISION -> {
+                isForegroundAppOwningMic = false
+                promoteToForeground(includeMediaProjection = isMediaProjectionForegroundActive)
+                AgentStateHub.setServiceRunning(true)
+                ensureOverlayAttached()
+                setOverlayVisibility(visible = true)
+                triggerScreenVisionFromOrb()
                 return START_STICKY
             }
 
@@ -447,7 +472,10 @@ class VoiceAgentService : Service() {
 
     private fun setOverlayVisibility(visible: Boolean) {
         mainHandler.post {
-            overlayView?.visibility = if (visible) android.view.View.VISIBLE else android.view.View.GONE
+            if (!visible) {
+                hideQuickMenu()
+            }
+            overlayView?.visibility = if (visible) View.VISIBLE else View.GONE
             AgentStateHub.setOverlayVisible(visible && overlayView != null)
         }
     }
@@ -484,9 +512,13 @@ class VoiceAgentService : Service() {
 
         val orb = FloatingOrbView(
             context = this,
-            onSingleTap = { toggleListening() },
-            onLongPressOpenApp = { openMainApp() },
+            onSingleTap = { onFloatingOrbTapped() },
+            onLongPressOpenApp = {
+                hideQuickMenu()
+                openMainApp()
+            },
             onDragMove = { dx, dy ->
+                hideQuickMenu()
                 val p = overlayParams ?: return@FloatingOrbView
                 val screenW = resources.displayMetrics.widthPixels
                 val screenH = resources.displayMetrics.heightPixels
@@ -512,7 +544,186 @@ class VoiceAgentService : Service() {
         }
     }
 
+    private fun onFloatingOrbTapped() {
+        when (activeVoiceState) {
+            OrbVoiceState.IDLE -> toggleQuickMenu()
+            OrbVoiceState.LISTENING,
+            OrbVoiceState.SPEAKING,
+            OrbVoiceState.THINKING -> {
+                hideQuickMenu()
+                toggleListening()
+            }
+        }
+    }
+
+    private fun toggleQuickMenu() {
+        if (isQuickMenuVisible) {
+            hideQuickMenu()
+        } else {
+            showQuickMenu()
+        }
+    }
+
+    private fun showQuickMenu() {
+        hideQuickMenu()
+        val orbParams = overlayParams ?: return
+        val dm = resources.displayMetrics
+        val d = dm.density
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val padH = (8 * d).toInt()
+            val padV = (6 * d).toInt()
+            setPadding(padH, padV, padH, padV)
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.parseColor("#F019263D"),
+                    Color.parseColor("#F5111827"),
+                    Color.parseColor("#FA0B111E")
+                )
+            ).apply {
+                cornerRadius = 26f * d
+                setStroke((1.3f * d).toInt(), Color.parseColor("#CC22D3EE"))
+            }
+            elevation = 14f * d
+        }
+
+        fun createQuickActionChip(
+            label: String,
+            accentHex: String,
+            bgHex: String,
+            onClick: () -> Unit
+        ): TextView {
+            return TextView(this).apply {
+                text = label
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                val hp = (11 * d).toInt()
+                val vp = (8 * d).toInt()
+                setPadding(hp, vp, hp, vp)
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(bgHex))
+                    cornerRadius = 18f * d
+                    setStroke((1f * d).toInt(), Color.parseColor(accentHex))
+                }
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = (6 * d).toInt()
+                }
+                layoutParams = lp
+                setOnClickListener {
+                    hideQuickMenu()
+                    onClick()
+                }
+            }
+        }
+
+        container.addView(
+            createQuickActionChip("Mic", "#34D399", "#2610B981") {
+                toggleListening()
+            }
+        )
+        container.addView(
+            createQuickActionChip("Screen Vision", "#22D3EE", "#2B2563EB") {
+                triggerScreenVisionFromOrb()
+            }
+        )
+        container.addView(
+            createQuickActionChip("Open", "#60A5FA", "#221E293B") {
+                openMainApp()
+            }
+        )
+        val stopChip = createQuickActionChip("X", "#FB7185", "#2EE11D48") {
+            stopAgentAndSelf()
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = 0
+        }
+        container.addView(stopChip)
+
+        container.measure(
+            View.MeasureSpec.makeMeasureSpec(dm.widthPixels, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(dm.heightPixels, View.MeasureSpec.AT_MOST)
+        )
+        val menuW = container.measuredWidth
+        val menuH = container.measuredHeight
+        val orbSizePx = orbParams.width
+        val gapPx = (8 * d).toInt()
+        val orbCenterX = orbParams.x + orbSizePx / 2
+        val menuX = if (orbCenterX > dm.widthPixels / 2) {
+            (orbParams.x - menuW - gapPx).coerceAtLeast((8 * d).toInt())
+        } else {
+            (orbParams.x + orbSizePx + gapPx).coerceAtMost((dm.widthPixels - menuW - (8 * d).toInt()).coerceAtLeast(0))
+        }
+        val menuY = (orbParams.y + (orbSizePx - menuH) / 2)
+            .coerceIn((28 * d).toInt(), (dm.heightPixels - menuH - (28 * d).toInt()).coerceAtLeast(0))
+
+        val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            windowType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = menuX
+            y = menuY
+        }
+
+        try {
+            windowManager.addView(container, params)
+            quickMenuView = container
+            quickMenuParams = params
+            isQuickMenuVisible = true
+        } catch (_: Exception) {
+            quickMenuView = null
+            quickMenuParams = null
+            isQuickMenuVisible = false
+        }
+    }
+
+    private fun hideQuickMenu() {
+        val view = quickMenuView ?: return
+        try {
+            windowManager.removeView(view)
+        } catch (_: Exception) {
+        }
+        quickMenuView = null
+        quickMenuParams = null
+        isQuickMenuVisible = false
+    }
+
+    /**
+     * Triggered from the floating mini-orb "Screen Vision" quick action button:
+     * captures a single screenshot frame via MediaProjection (plus Accessibility tree),
+     * sends it directly to `gemini-2.5-flash`, and immediately speaks + displays the answer.
+     */
+    private fun triggerScreenVisionFromOrb() {
+        hideQuickMenu()
+        if (!ScreenCaptureManager.isReady && NexusAccessibilityService.instance == null) {
+            AgentStateHub.requestScreenVisionFromOverlay()
+            openMainApp()
+            return
+        }
+        handleSpokenCommand("What is on my screen right now? Explain clearly and concisely.")
+    }
+
     private fun removeOverlay() {
+        hideQuickMenu()
         val view = overlayView ?: return
         try {
             windowManager.removeView(view)
@@ -735,9 +946,19 @@ class VoiceAgentService : Service() {
                 }
             }
 
-            // Refresh engine repo in case user signed in / added keys while service was running
+            // Refresh engine repo & personal memory provider in case user signed in / updated memory
             val latestRepo = AgentStateHub.getOrCreateAdminRepository(applicationContext)
-            geminiEngine = GeminiApiEngine(latestRepo, ChatImageManager(applicationContext))
+            val latestMemoryRepo = AgentStateHub.getOrCreateMemoryRepository(applicationContext)
+            geminiEngine = GeminiApiEngine(
+                adminRepository = latestRepo,
+                imageManager = ChatImageManager(applicationContext),
+                memoryPromptProvider = { latestMemoryRepo.buildPromptMemoryBlock() }
+            )
+
+            // Save any explicit memory cues immediately
+            VoiceCommandRouter.detectExplicitUserMemory(spoken)?.let { fact ->
+                latestMemoryRepo.saveFact(fact.category, fact.fact)
+            }
 
             val result = geminiEngine.generateAgentReplyWithVision(
                 userPrompt = spoken,
@@ -792,9 +1013,14 @@ class VoiceAgentService : Service() {
                         }
                     }
 
-                    // Fallback: detect direct YouTube play requests if Gemini didn't emit a tag
+                    // Persist any <MAXA_MEMORY> facts returned by Gemini
+                    for (mem in parsed.memories) {
+                        latestMemoryRepo.saveFact(mem.category, mem.fact)
+                    }
+
+                    // Fallback: detect direct device commands (YouTube, WhatsApp, Flashlight, Wi-Fi/BT, Open App, etc.)
                     val actionsToRun = if (parsed.actions.isEmpty()) {
-                        listOfNotNull(VoiceCommandRouter.detectDirectYouTubePlayIntent(spoken))
+                        listOfNotNull(VoiceCommandRouter.detectDirectDeviceAction(spoken))
                     } else {
                         parsed.actions
                     }

@@ -12,6 +12,8 @@ import com.example.data.local.AdminSettingsStore
 import com.example.data.local.AppDatabase
 import com.example.data.repository.AdminRepository
 import com.example.data.repository.LocalAdminRepository
+import com.example.data.repository.LocalMemoryRepository
+import com.example.data.repository.MemoryRepository
 import com.example.ui.components.OrbVoiceState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -58,11 +60,21 @@ object AgentStateHub {
     private val _accessibilityPrompt = MutableStateFlow<AccessibilityPromptRequest?>(null)
     val accessibilityPrompt: StateFlow<AccessibilityPromptRequest?> = _accessibilityPrompt.asStateFlow()
 
+    private val _pendingScreenVisionCapture = MutableStateFlow(false)
+    val pendingScreenVisionCapture: StateFlow<Boolean> = _pendingScreenVisionCapture.asStateFlow()
+
     @Volatile
     private var sharedAdminRepository: AdminRepository? = null
 
+    @Volatile
+    private var sharedMemoryRepository: MemoryRepository? = null
+
     fun attachAdminRepository(repository: AdminRepository) {
         sharedAdminRepository = repository
+    }
+
+    fun attachMemoryRepository(repository: MemoryRepository) {
+        sharedMemoryRepository = repository
     }
 
     fun getOrCreateAdminRepository(context: Context): AdminRepository {
@@ -74,6 +86,21 @@ object AgentStateHub {
         )
         sharedAdminRepository = fallback
         return fallback
+    }
+
+    fun getOrCreateMemoryRepository(context: Context): MemoryRepository {
+        sharedMemoryRepository?.let { return it }
+        val fallback = LocalMemoryRepository(context.applicationContext)
+        sharedMemoryRepository = fallback
+        return fallback
+    }
+
+    fun requestScreenVisionFromOverlay() {
+        _pendingScreenVisionCapture.value = true
+    }
+
+    fun consumePendingScreenVisionRequest() {
+        _pendingScreenVisionCapture.value = false
     }
 
     fun setServiceRunning(running: Boolean) {

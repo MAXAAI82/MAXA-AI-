@@ -128,4 +128,14 @@
     <string name="jarvis_notification_listening">Listening for your command…</string>
     <string name="jarvis_notification_thinking">Analyzing &amp; executing…</string>
     <string name="jarvis_notification_speaking">Speaking response…</string>
+
+    <!-- Screen Vision & Persistent Personal Memory -->
+    <string name="action_screen_vision">Screen Vision (Ask About Screen)</string>
+    <string name="action_manage_memory">Manage Memory</string>
+    <string name="memory_dialog_title">Personal Memory</string>
+    <string name="memory_dialog_subtitle">MAXA AI remembers your name, preferences, and goals across sessions to give smarter personalized answers.</string>
+    <string name="memory_add_hint">Add a fact to remember…</string>
+    <string name="memory_add_action">Add memory</string>
+    <string name="memory_empty_state">No saved memories yet. Share your name, interests, or goals in chat—or add one above!</string>
+    <string name="memory_clear_all">Clear All</string>
 </resources>

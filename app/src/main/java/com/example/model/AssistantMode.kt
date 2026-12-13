@@ -27,8 +27,7 @@ enum class AssistantMode(
     );
 
     companion object {
-        const val IMAGE_GENERATION_PRIMARY_MODEL = "gemini-2.5-flash-image"
-        const val IMAGE_GENERATION_FALLBACK_MODEL = "imagen-3.0-generate-002"
+        const val IMAGE_GENERATION_MODEL_ID = "gemini-2.5-flash-image"
 
         const val LIVE_VOICE_DIRECTIVE =
             "LIVE VOICE CALL MODE ACTIVE: You are MAXA AI, speaking aloud in a real-time two-way voice conversation like a close, intelligent human friend. " +

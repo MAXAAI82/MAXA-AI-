@@ -35,7 +35,7 @@ sealed class ImageGenResult {
         val mimeType: String,
         val caption: String,
         val keyIdUsed: String,
-        val modelUsed: String = AssistantMode.IMAGE_GENERATION_PRIMARY_MODEL
+        val modelUsed: String = AssistantMode.IMAGE_GENERATION_MODEL_ID
     ) : ImageGenResult()
 
     data object NoActiveKeys : ImageGenResult()
@@ -50,7 +50,8 @@ data class KeyTestOutcome(
 
 class GeminiApiEngine(
     private val adminRepository: AdminRepository,
-    private val imageManager: ChatImageManager
+    private val imageManager: ChatImageManager,
+    private val memoryPromptProvider: suspend () -> String = { "" }
 ) {
     companion object {
         private val AUTO_FALLBACK_MODELS = listOf(
@@ -110,12 +111,22 @@ class GeminiApiEngine(
             activeKeys[(startIndex + offset) % total]
         }
 
+        val memoryBlock = try {
+            memoryPromptProvider().trim()
+        } catch (_: Exception) {
+            ""
+        }
+
         val systemInstruction = buildString {
             val custom = settings.customSystemPrompt
                 .trim()
                 .replace("Nexus AI", "MAXA AI", ignoreCase = true)
             if (custom.isNotEmpty()) {
                 append(custom)
+                append("\n\n")
+            }
+            if (memoryBlock.isNotEmpty()) {
+                append(memoryBlock)
                 append("\n\n")
             }
             if (isVoiceMode) {
@@ -367,12 +378,22 @@ class GeminiApiEngine(
             activeKeys[(startIndex + offset) % total]
         }
 
+        val memoryBlock = try {
+            memoryPromptProvider().trim()
+        } catch (_: Exception) {
+            ""
+        }
+
         val systemInstruction = buildString {
             val custom = settings.customSystemPrompt
                 .trim()
                 .replace("Nexus AI", "MAXA AI", ignoreCase = true)
             if (custom.isNotEmpty()) {
                 append(custom)
+                append("\n\n")
+            }
+            if (memoryBlock.isNotEmpty()) {
+                append(memoryBlock)
                 append("\n\n")
             }
             append(AssistantMode.LIVE_VOICE_DIRECTIVE)
@@ -506,11 +527,10 @@ class GeminiApiEngine(
     }
 
     /**
-     * Generates an image or logo (or edits a reference image) using live Gemini image models
-     * with automatic seamless fallback:
-     * 1. `gemini-2.5-flash-image` (`:generateContent` with `responseModalities: ["TEXT", "IMAGE"]`)
-     * 2. `imagen-3.0-generate-002` (`:predict` returning base64 PNG/JPEG)
-     * plus Smart Round-Robin rotation across all active API keys.
+     * Generates an image or logo (or edits an attached reference image/logo) using
+     * Gemini's live `gemini-2.5-flash-image:generateContent` endpoint with
+     * `responseModalities: ["TEXT", "IMAGE"]`, Smart Round-Robin key rotation,
+     * and automatic failover across all active API keys.
      */
     suspend fun generateImageWithFailover(
         prompt: String,
@@ -531,13 +551,15 @@ class GeminiApiEngine(
             activeKeys[(startIndex + offset) % total]
         }
 
-        val enhancedPrompt = buildCleanImagePrompt(prompt)
-        val geminiImagePayload = buildImageGenRequestJson(
-            prompt = enhancedPrompt,
+        val hasReferenceImage = !referenceImagePath.isNullOrBlank()
+        val primaryPrompt = buildCleanImagePrompt(prompt, hasReferenceImage)
+        val primaryPayload = buildImageGenRequestJson(
+            prompt = primaryPrompt,
             referenceImagePath = referenceImagePath,
             referenceMimeType = referenceMimeType
         )
-        val imagenPayload = buildImagenPredictRequestJson(prompt = enhancedPrompt)
+        val imageModel = AssistantMode.IMAGE_GENERATION_MODEL_ID
+        val encodedModel = URLEncoder.encode(imageModel, "UTF-8")
 
         var lastFailureReason = "Image generation failed across all active API keys."
 
@@ -545,27 +567,35 @@ class GeminiApiEngine(
             currentCoroutineContext().ensureActive()
 
             val encodedKey = URLEncoder.encode(apiKey.keyValue.trim(), "UTF-8")
-            var sawInvalidKey = false
-            var sawRateLimit = false
-            var keyErrorDetail: String? = null
+            val url =
+                "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:generateContent?key=$encodedKey"
 
-            // Attempt 1: gemini-2.5-flash-image (:generateContent with responseModalities TEXT + IMAGE)
-            val flashModel = AssistantMode.IMAGE_GENERATION_PRIMARY_MODEL
-            val flashUrl =
-                "https://generativelanguage.googleapis.com/v1beta/models/${URLEncoder.encode(flashModel, "UTF-8")}:generateContent?key=$encodedKey"
+            var payloadToSend = primaryPayload
+            var retriedForImageOutput = false
 
-            val flashCall = client.newCall(
-                Request.Builder()
-                    .url(flashUrl)
-                    .post(geminiImagePayload.toRequestBody(jsonMediaType))
-                    .build()
-            )
-            activeCall = flashCall
+            while (true) {
+                currentCoroutineContext().ensureActive()
 
-            try {
-                flashCall.execute().use { resp ->
-                    val bodyStr = resp.body?.string().orEmpty()
-                    if (resp.isSuccessful) {
+                val call = client.newCall(
+                    Request.Builder()
+                        .url(url)
+                        .post(payloadToSend.toRequestBody(jsonMediaType))
+                        .build()
+                )
+                activeCall = call
+
+                var shouldRetryWithExplicitImagePrompt = false
+
+                try {
+                    call.execute().use { resp ->
+                        val bodyStr = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            val (status, message) = classifyHttpError(resp.code, bodyStr)
+                            adminRepository.recordKeyFailure(apiKey.id, status, message)
+                            lastFailureReason = message
+                            return@use
+                        }
+
                         val parsed = extractGeneratedImageAndText(bodyStr)
                         if (parsed != null && !parsed.base64Image.isNullOrBlank()) {
                             val saved = imageManager.saveGeneratedBase64Image(
@@ -582,109 +612,47 @@ class GeminiApiEngine(
                                     mimeType = saved.mimeType,
                                     caption = parsed.captionText,
                                     keyIdUsed = apiKey.id,
-                                    modelUsed = flashModel
+                                    modelUsed = imageModel
                                 )
                             }
                         }
-                        lastFailureReason = parsed?.captionText?.takeIf { it.isNotBlank() }
-                            ?: "Primary image model did not return image bytes; trying Imagen fallback."
-                        keyErrorDetail = lastFailureReason
-                    } else {
-                        val (status, message) = classifyHttpError(resp.code, bodyStr)
-                        if (status == ApiKeyStatus.RATE_LIMITED) sawRateLimit = true
-                        if (status == ApiKeyStatus.INVALID && (resp.code == 401 || resp.code == 403)) {
-                            sawInvalidKey = true
-                        }
-                        keyErrorDetail = message
-                        lastFailureReason = message
-                    }
-                }
-            } catch (ce: CancellationException) {
-                activeCall = null
-                throw ce
-            } catch (ioe: IOException) {
-                if (userCancelledStream) {
-                    activeCall = null
-                    throw CancellationException("Generation stopped by user")
-                }
-                val msg = ioe.message ?: "Network error"
-                keyErrorDetail = msg
-                lastFailureReason = "Network error: $msg"
-            } finally {
-                if (activeCall === flashCall) activeCall = null
-            }
 
-            // If key itself is completely unauthorized (401/403), skip Imagen on this key and rotate key
-            if (sawInvalidKey) {
-                adminRepository.recordKeyFailure(apiKey.id, ApiKeyStatus.INVALID, keyErrorDetail)
-                continue
-            }
-
-            currentCoroutineContext().ensureActive()
-
-            // Attempt 2: imagen-3.0-generate-002 (:predict endpoint)
-            val imagenModel = AssistantMode.IMAGE_GENERATION_FALLBACK_MODEL
-            val imagenUrl =
-                "https://generativelanguage.googleapis.com/v1beta/models/${URLEncoder.encode(imagenModel, "UTF-8")}:predict?key=$encodedKey"
-
-            val imagenCall = client.newCall(
-                Request.Builder()
-                    .url(imagenUrl)
-                    .post(imagenPayload.toRequestBody(jsonMediaType))
-                    .build()
-            )
-            activeCall = imagenCall
-
-            try {
-                imagenCall.execute().use { resp ->
-                    val bodyStr = resp.body?.string().orEmpty()
-                    if (resp.isSuccessful) {
-                        val parsed = extractImagenPrediction(bodyStr)
-                        if (parsed != null && !parsed.base64Image.isNullOrBlank()) {
-                            val saved = imageManager.saveGeneratedBase64Image(
-                                base64Data = parsed.base64Image,
-                                mimeType = parsed.mimeType ?: "image/png"
+                        // If HTTP 200 returned text only without an image part, retry once with an explicit image-output instruction
+                        if (!retriedForImageOutput) {
+                            retriedForImageOutput = true
+                            val explicitPrompt = if (hasReferenceImage) {
+                                "Output the edited image directly as an image (do not reply with text only). Edit request: ${prompt.trim()}"
+                            } else {
+                                "Generate and output the actual image directly (do not reply with text only). Image request: ${prompt.trim()}"
+                            }
+                            payloadToSend = buildImageGenRequestJson(
+                                prompt = explicitPrompt,
+                                referenceImagePath = referenceImagePath,
+                                referenceMimeType = referenceMimeType
                             )
-                            if (saved != null) {
-                                adminRepository.recordKeySuccess(apiKey.id)
-                                val nextIndex = (startIndex + attemptOffset + 1) % total
-                                adminRepository.advanceRoundRobinIndex(nextIndex)
-                                activeCall = null
-                                return@withContext ImageGenResult.Success(
-                                    imagePath = saved.filePath,
-                                    mimeType = saved.mimeType,
-                                    caption = "",
-                                    keyIdUsed = apiKey.id,
-                                    modelUsed = imagenModel
-                                )
-                            }
+                            shouldRetryWithExplicitImagePrompt = true
+                            return@use
                         }
-                        lastFailureReason = "Imagen returned no image bytes for this prompt."
-                        keyErrorDetail = lastFailureReason
-                    } else {
-                        val (status, message) = classifyHttpError(resp.code, bodyStr)
-                        if (status == ApiKeyStatus.RATE_LIMITED) sawRateLimit = true
-                        keyErrorDetail = message
-                        lastFailureReason = message
-                    }
-                }
-            } catch (ce: CancellationException) {
-                activeCall = null
-                throw ce
-            } catch (ioe: IOException) {
-                if (userCancelledStream) {
-                    activeCall = null
-                    throw CancellationException("Generation stopped by user")
-                }
-                val msg = ioe.message ?: "Network error"
-                keyErrorDetail = msg
-                lastFailureReason = "Network error: $msg"
-            } finally {
-                if (activeCall === imagenCall) activeCall = null
-            }
 
-            if (sawRateLimit) {
-                adminRepository.recordKeyFailure(apiKey.id, ApiKeyStatus.RATE_LIMITED, keyErrorDetail)
+                        lastFailureReason = parsed?.captionText?.takeIf { it.isNotBlank() }
+                            ?: "Model did not return an image for this prompt. Try describing the image in a bit more detail."
+                    }
+                } catch (ce: CancellationException) {
+                    activeCall = null
+                    throw ce
+                } catch (ioe: IOException) {
+                    if (userCancelledStream) {
+                        activeCall = null
+                        throw CancellationException("Generation stopped by user")
+                    }
+                    val msg = ioe.message ?: "Network error"
+                    adminRepository.recordKeyFailure(apiKey.id, ApiKeyStatus.UNTESTED, msg)
+                    lastFailureReason = "Network error: $msg"
+                } finally {
+                    if (activeCall === call) activeCall = null
+                }
+
+                if (!shouldRetryWithExplicitImagePrompt) break
             }
         }
 
@@ -766,14 +734,17 @@ class GeminiApiEngine(
             KeyTestOutcome(apiKey.id, finalStatus, finalMessage)
         }
 
-    private fun buildCleanImagePrompt(rawPrompt: String): String {
+    private fun buildCleanImagePrompt(rawPrompt: String, hasReferenceImage: Boolean): String {
         val trimmed = rawPrompt.trim()
+        if (hasReferenceImage) {
+            return "Edit or redesign the attached image according to this request and output the resulting image: $trimmed"
+        }
         val lower = trimmed.lowercase()
         val isLogoRequest = lower.contains("logo") || lower.contains("icon") || lower.contains("emblem")
         return if (isLogoRequest) {
-            "High-resolution professional vector-style logo design, crisp clean typography, centered composition, studio lighting, modern aesthetic: $trimmed"
+            "Generate a high-resolution, professional modern logo image with clean typography, balanced centered composition, and crisp studio polish for: $trimmed"
         } else {
-            "High quality, crisp, detailed visual artwork: $trimmed"
+            "Generate a high-resolution, detailed visual image for: $trimmed"
         }
     }
 
@@ -853,9 +824,9 @@ class GeminiApiEngine(
             if (!base64.isNullOrEmpty()) {
                 parts.put(
                     JSONObject().put(
-                        "inline_data",
+                        "inlineData",
                         JSONObject().apply {
-                            put("mime_type", referenceMimeType ?: "image/jpeg")
+                            put("mimeType", referenceMimeType ?: "image/jpeg")
                             put("data", base64)
                         }
                     )
@@ -884,48 +855,11 @@ class GeminiApiEngine(
         }.toString()
     }
 
-    private fun buildImagenPredictRequestJson(prompt: String): String {
-        return JSONObject().apply {
-            put(
-                "instances",
-                JSONArray().put(
-                    JSONObject().put("prompt", prompt)
-                )
-            )
-            put(
-                "parameters",
-                JSONObject().apply {
-                    put("sampleCount", 1)
-                    put("aspectRatio", "1:1")
-                }
-            )
-        }.toString()
-    }
-
     private data class ParsedImageGenPayload(
         val base64Image: String?,
         val mimeType: String?,
         val captionText: String
     )
-
-    private fun extractImagenPrediction(jsonStr: String): ParsedImageGenPayload? {
-        return try {
-            val root = JSONObject(jsonStr)
-            val predictions = root.optJSONArray("predictions") ?: return null
-            if (predictions.length() == 0) return null
-            val first = predictions.getJSONObject(0)
-            val data = first.optString("bytesBase64Encoded", "")
-            if (data.isBlank()) return null
-            val mime = first.optString("mimeType", "image/png").ifBlank { "image/png" }
-            ParsedImageGenPayload(
-                base64Image = data,
-                mimeType = mime,
-                captionText = ""
-            )
-        } catch (_: Exception) {
-            null
-        }
-    }
 
     private fun extractGeneratedImageAndText(jsonStr: String): ParsedImageGenPayload? {
         return try {

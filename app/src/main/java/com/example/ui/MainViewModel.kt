@@ -21,10 +21,14 @@ import com.example.data.remote.AuthUserInfo
 import com.example.data.remote.FirestoreAdminRepository
 import com.example.data.remote.FirestoreChatRepository
 import com.example.data.remote.FirestoreUserProfileRepository
+import com.example.data.remote.UserMemoryItem
 import com.example.data.repository.AdminRepository
 import com.example.data.repository.ChatRepository
+import com.example.data.repository.FirestoreMemoryRepository
 import com.example.data.repository.LocalAdminRepository
 import com.example.data.repository.LocalChatRepository
+import com.example.data.repository.LocalMemoryRepository
+import com.example.data.repository.MemoryRepository
 import com.example.model.ApiKeyStatus
 import com.example.model.AssistantMode
 import com.example.network.GeminiApiEngine
@@ -88,7 +92,20 @@ class MainViewModel(
         null
     }
 
-    private val geminiEngine = GeminiApiEngine(adminRepository, imageManager)
+    private val memoryRepository: MemoryRepository = if (isCloudSyncActive) {
+        FirestoreMemoryRepository(firestore!!, currentUser.uid)
+    } else {
+        LocalMemoryRepository(application)
+    }
+
+    private val geminiEngine = GeminiApiEngine(
+        adminRepository = adminRepository,
+        imageManager = imageManager,
+        memoryPromptProvider = { memoryRepository.buildPromptMemoryBlock() }
+    )
+
+    val userMemories: StateFlow<List<UserMemoryItem>> = memoryRepository.observeMemories()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val speakingMessageId: StateFlow<String?> = ttsManager.speakingMessageId
 
@@ -181,6 +198,7 @@ class MainViewModel(
 
     init {
         AgentStateHub.attachAdminRepository(adminRepository)
+        AgentStateHub.attachMemoryRepository(memoryRepository)
         if (isCloudSyncActive) {
             viewModelScope.launch {
                 userProfileRepository?.syncUserProfile(currentUser)
@@ -252,6 +270,133 @@ class MainViewModel(
                     _snackbarMessage.value = err.message ?: "Failed to save image to gallery."
                 }
             )
+        }
+    }
+
+    // --- Persistent Personal Memory CRUD ---
+
+    fun addManualMemory(category: String, fact: String) {
+        val clean = fact.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            val saved = memoryRepository.saveFact(category, clean)
+            _snackbarMessage.value = if (saved) {
+                "Memory saved."
+            } else {
+                "That memory is already saved."
+            }
+        }
+    }
+
+    fun deleteMemory(memoryId: String) {
+        viewModelScope.launch {
+            memoryRepository.deleteMemory(memoryId)
+            _snackbarMessage.value = "Memory removed."
+        }
+    }
+
+    fun clearAllMemories() {
+        viewModelScope.launch {
+            memoryRepository.clearAllMemories()
+            _snackbarMessage.value = "All personal memories cleared."
+        }
+    }
+
+    /**
+     * One-tap Screen Vision ("Ask About Screen"): captures a single MediaProjection screenshot
+     * frame (plus Accessibility UI tree if connected), sends it with [rawQuestion] to
+     * `gemini-2.5-flash`, displays the response in chat, AND speaks the answer aloud immediately.
+     */
+    fun askAboutCurrentScreen(rawQuestion: String) {
+        if (_isGenerating.value) return
+        if (!hasActiveApiKeys.value) {
+            _snackbarMessage.value = CONFIGURING_NOTICE
+            return
+        }
+        val appCtx = getApplication<Application>()
+        val question = rawQuestion.trim().ifBlank {
+            "What is on my screen right now? Explain clearly and concisely."
+        }
+
+        generationJob = viewModelScope.launch {
+            val sessionId = ensureActiveSession(AssistantMode.GENERAL, "Screen Vision: $question")
+            val userMsg = ChatMessageEntity(
+                sessionId = sessionId,
+                role = "user",
+                content = question,
+                timestamp = System.currentTimeMillis()
+            )
+            chatRepository.addMessage(userMsg)
+
+            val aiMsg = ChatMessageEntity(
+                sessionId = sessionId,
+                role = "model",
+                content = "",
+                timestamp = System.currentTimeMillis() + 1
+            )
+            chatRepository.addMessage(aiMsg)
+
+            generationStartedAtMs = System.currentTimeMillis()
+            _isGenerating.value = true
+            _isGeneratingImage.value = false
+            _streamingMessageId.value = aiMsg.id
+            _streamingText.value = ""
+
+            try {
+                // Brief settle window so any permission dialog closes cleanly before capture
+                delay(220L)
+                val frameB64 = if (ScreenCaptureManager.isReady) {
+                    ScreenCaptureManager.captureScreenJpegBase64(appCtx)
+                } else {
+                    null
+                }
+                val screenTree = NexusAccessibilityService.instance?.extractScreenContextText()
+
+                if (frameB64 == null && screenTree.isNullOrBlank()) {
+                    val notice = "Screen Vision is not active yet. Tap the Screen Vision button to allow screen capture."
+                    chatRepository.updateMessage(aiMsg.id, notice, isError = true)
+                    return@launch
+                }
+
+                when (
+                    val result = geminiEngine.generateAgentReplyWithVision(
+                        userPrompt = question,
+                        screenJpegBase64 = frameB64,
+                        screenAccessibilityTree = screenTree
+                    )
+                ) {
+                    is StreamResult.Success -> {
+                        val parsed = VoiceCommandRouter.parseReply(result.fullText)
+                        for (mem in parsed.memories) {
+                            memoryRepository.saveFact(mem.category, mem.fact)
+                        }
+                        val cleanFinal = parsed.spokenText.ifBlank { "I analyzed your screen." }
+                        chatRepository.updateMessage(aiMsg.id, cleanFinal, isError = false)
+                        AgentStateHub.updateLastSpokenReply(cleanFinal)
+                        // Speak the Screen Vision answer aloud immediately!
+                        ttsManager.toggleSpeak(aiMsg.id, cleanFinal)
+                    }
+
+                    StreamResult.NoActiveKeys -> {
+                        chatRepository.updateMessage(aiMsg.id, CONFIGURING_NOTICE, isError = true)
+                    }
+
+                    is StreamResult.AllKeysFailed -> {
+                        chatRepository.updateMessage(
+                            aiMsg.id,
+                            "Could not analyze the screen right now. Please try again shortly.",
+                            isError = true
+                        )
+                    }
+                }
+            } catch (_: CancellationException) {
+                chatRepository.updateMessage(aiMsg.id, "*Screen Vision cancelled.*", isError = false)
+            } finally {
+                _isGenerating.value = false
+                _isGeneratingImage.value = false
+                _streamingMessageId.value = null
+                _streamingText.value = ""
+            }
         }
     }
 
@@ -439,8 +584,14 @@ class MainViewModel(
                 when (result) {
                     is StreamResult.Success -> {
                         val parsed = VoiceCommandRouter.parseReply(result.fullText)
+                        VoiceCommandRouter.detectExplicitUserMemory(spoken)?.let { mem ->
+                            memoryRepository.saveFact(mem.category, mem.fact)
+                        }
+                        for (mem in parsed.memories) {
+                            memoryRepository.saveFact(mem.category, mem.fact)
+                        }
                         val actionsToRun = if (parsed.actions.isEmpty()) {
-                            listOfNotNull(VoiceCommandRouter.detectDirectYouTubePlayIntent(spoken))
+                            listOfNotNull(VoiceCommandRouter.detectDirectDeviceAction(spoken))
                         } else {
                             parsed.actions
                         }
@@ -893,8 +1044,14 @@ class MainViewModel(
                     when (result) {
                         is StreamResult.Success -> {
                             val parsed = VoiceCommandRouter.parseReply(result.fullText)
+                            VoiceCommandRouter.detectExplicitUserMemory(promptText)?.let { mem ->
+                                memoryRepository.saveFact(mem.category, mem.fact)
+                            }
+                            for (mem in parsed.memories) {
+                                memoryRepository.saveFact(mem.category, mem.fact)
+                            }
                             val actionsToRun = if (parsed.actions.isEmpty()) {
-                                listOfNotNull(VoiceCommandRouter.detectDirectYouTubePlayIntent(promptText))
+                                listOfNotNull(VoiceCommandRouter.detectDirectDeviceAction(promptText))
                             } else {
                                 parsed.actions
                             }
@@ -905,6 +1062,9 @@ class MainViewModel(
                                 content = cleanFinal,
                                 isError = false
                             )
+                            if (isScreenQuery && savedAttachment == null) {
+                                ttsManager.toggleSpeak(aiMsg.id, cleanFinal)
+                            }
                         }
 
                         StreamResult.NoActiveKeys -> {
@@ -1006,10 +1166,10 @@ class MainViewModel(
             return true
         }
 
-        // Creative image transformation when the user attached a reference photo
+        // Creative image-to-image transformation & editing when the user attached a photo/logo
         if (hasAttachedImage) {
             val editWithImage = Regex(
-                "\\b(turn\\s+this|convert\\s+this|transform\\s+this|reimagine|stylize|make\\s+this\\s+look|edit\\s+this\\s+(image|photo|picture)|remix\\s+this)\\b"
+                "\\b(turn\\s+this|convert\\s+this|transform\\s+this|reimagine|stylize|redesign|recolor|enhance|upscale|make\\s+(this|it)|edit\\s+(this|it|photo|image|logo|picture)|remix\\s+(this|it)|change\\s+(the\\s+)?(background|color|colour|style|text|font|theme)|remove\\s+(the\\s+)?(background|bg|text|object)|add\\s+(a|an|some|neon|glow|3d|shadow|text|wings|fire|effect)|3d\\s+(banao|bana\\s*do|kar\\s*do|style|effect|look)|cartoon|anime|cyberpunk|neon|banao|bana\\s*do|bana\\s*kar\\s*do|banakar\\s*do|kar\\s*do|badal\\s*do|hata\\s*do|edit\\s*karo|edit\\s*kar\\s*do)\\b"
             )
             if (editWithImage.containsMatchIn(lower)) {
                 return true

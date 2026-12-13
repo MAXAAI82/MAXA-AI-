@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PersonOutline
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -89,11 +90,13 @@ fun SidebarContent(
     currentUser: AuthUserInfo,
     sessions: List<ChatSessionEntity>,
     activeSessionId: String?,
+    memoryCount: Int,
     onNewChat: () -> Unit,
     onSelectSession: (ChatSessionEntity) -> Unit,
     onRenameSession: (String, String) -> Unit,
     onDeleteSession: (String) -> Unit,
     onLogoTapped: () -> Unit,
+    onManageMemoryClick: () -> Unit,
     onLogoutOrSignInClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -300,6 +303,57 @@ fun SidebarContent(
             }
 
             Spacer(Modifier.height(8.dp))
+
+            // 3D Glass Manage Personal Memory Tile Button
+            Tactile3DPillButton(
+                onClick = onManageMemoryClick,
+                style = Glass3DButtonStyle.ObsidianGlass,
+                cornerRadius = 16.dp,
+                minHeight = 46.dp,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("sidebar_manage_memory_button")
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Psychology,
+                            contentDescription = stringResource(R.string.action_manage_memory),
+                            tint = CyanBright,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.action_manage_memory),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = TextPrimary
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(CyanBright.copy(alpha = 0.16f))
+                            .border(0.8.dp, CyanBright.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = memoryCount.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CyanBright,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
 
             // 3D Elevated Glass User Profile / Logout Card
             SidebarUserProfileFooter(

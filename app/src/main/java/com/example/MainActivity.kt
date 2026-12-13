@@ -56,6 +56,7 @@ import com.example.ui.components.AdminLoginDialog
 import com.example.ui.components.AuthWelcomeScreen
 import com.example.ui.components.ChatMainArea
 import com.example.ui.components.Glass3DSnackbar
+import com.example.ui.components.MemoryManagerDialog
 import com.example.ui.components.SidebarContent
 import com.example.ui.theme.CyanBright
 import com.example.ui.theme.NexusAiTheme
@@ -350,12 +351,14 @@ fun NexusAiApp(
     val isAdminPanelOpen by viewModel.isAdminPanelOpen.collectAsStateWithLifecycle()
     val isTestingAllKeys by viewModel.isTestingAllKeys.collectAsStateWithLifecycle()
     val testingKeyIds by viewModel.testingKeyIds.collectAsStateWithLifecycle()
+    val userMemories by viewModel.userMemories.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var desktopSidebarExpanded by remember { mutableStateOf(true) }
+    var showMemoryDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(snackbarMessage) {
         val msg = snackbarMessage
@@ -380,11 +383,13 @@ fun NexusAiApp(
                                 currentUser = viewModel.currentUser,
                                 sessions = sessions,
                                 activeSessionId = activeSessionId,
+                                memoryCount = userMemories.size,
                                 onNewChat = { viewModel.startNewChat() },
                                 onSelectSession = { viewModel.selectSession(it) },
                                 onRenameSession = { id, title -> viewModel.renameSession(id, title) },
                                 onDeleteSession = { viewModel.deleteSession(it) },
                                 onLogoTapped = { viewModel.onLogoOrTitleTapped() },
+                                onManageMemoryClick = { showMemoryDialog = true },
                                 onLogoutOrSignInClick = onLogoutOrSignIn
                             )
                         }
@@ -424,6 +429,7 @@ fun NexusAiApp(
                         onBuildExportTranscript = { viewModel.buildExportTranscript() },
                         onPostNotice = { viewModel.postNotice(it) },
                         onSendMessage = { viewModel.sendMessage(it) },
+                        onAskAboutScreen = { viewModel.askAboutCurrentScreen(it) },
                         onStopGenerating = { viewModel.stopGenerating() },
                         onClearChat = { viewModel.clearCurrentChat() },
                         modifier = Modifier.weight(1f)
@@ -442,6 +448,7 @@ fun NexusAiApp(
                                 currentUser = viewModel.currentUser,
                                 sessions = sessions,
                                 activeSessionId = activeSessionId,
+                                memoryCount = userMemories.size,
                                 onNewChat = {
                                     viewModel.startNewChat()
                                     scope.launch { drawerState.close() }
@@ -453,6 +460,10 @@ fun NexusAiApp(
                                 onRenameSession = { id, title -> viewModel.renameSession(id, title) },
                                 onDeleteSession = { viewModel.deleteSession(it) },
                                 onLogoTapped = { viewModel.onLogoOrTitleTapped() },
+                                onManageMemoryClick = {
+                                    scope.launch { drawerState.close() }
+                                    showMemoryDialog = true
+                                },
                                 onLogoutOrSignInClick = {
                                     scope.launch { drawerState.close() }
                                     onLogoutOrSignIn()
@@ -499,6 +510,7 @@ fun NexusAiApp(
                         onBuildExportTranscript = { viewModel.buildExportTranscript() },
                         onPostNotice = { viewModel.postNotice(it) },
                         onSendMessage = { viewModel.sendMessage(it) },
+                        onAskAboutScreen = { viewModel.askAboutCurrentScreen(it) },
                         onStopGenerating = { viewModel.stopGenerating() },
                         onClearChat = { viewModel.clearCurrentChat() }
                     )
@@ -538,6 +550,18 @@ fun NexusAiApp(
                 errorMessage = adminLoginError,
                 onDismiss = { viewModel.dismissAdminLogin() },
                 onSubmitPassword = { viewModel.submitAdminPassword(it) }
+            )
+        }
+
+        // Persistent Personal Memory Manager Modal
+        if (showMemoryDialog) {
+            MemoryManagerDialog(
+                memories = userMemories,
+                isCloudSyncActive = viewModel.isCloudSyncActive,
+                onAddMemory = { category, fact -> viewModel.addManualMemory(category, fact) },
+                onDeleteMemory = { memoryId -> viewModel.deleteMemory(memoryId) },
+                onClearAllMemories = { viewModel.clearAllMemories() },
+                onDismiss = { showMemoryDialog = false }
             )
         }
 

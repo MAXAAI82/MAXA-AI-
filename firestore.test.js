@@ -393,4 +393,81 @@ describe("Nexus AI Firestore Security Rules", () => {
       );
     });
   });
+
+  // -------------------------------------------------------------------------
+  // 3. Persistent Personal Memory (`users/{uid}/user_memory/{memoryId}`)
+  // -------------------------------------------------------------------------
+  describe("users/{uid}/user_memory/{memoryId}", () => {
+    test("allows owner CRUD and updatedAt desc list query", async () => {
+      const aliceDb = testEnv.authenticatedContext("alice").firestore();
+      const created = pastDate(5000);
+      const memRef = aliceDb.doc("users/alice/user_memory/mem-1");
+
+      await assertSucceeds(
+        memRef.set({
+          userId: "alice",
+          category: "name",
+          fact: "User's name is Alice",
+          createdAt: created,
+          updatedAt: created,
+        })
+      );
+
+      await assertSucceeds(memRef.get());
+      await assertSucceeds(
+        aliceDb
+          .collection("users/alice/user_memory")
+          .orderBy("updatedAt", "desc")
+          .get()
+      );
+
+      await assertSucceeds(
+        memRef.update({
+          fact: "User prefers being called Ali",
+          updatedAt: pastDate(1000),
+        })
+      );
+
+      await assertSucceeds(memRef.delete());
+    });
+
+    test("blocks cross-user access and invalid categories or spoofed userId", async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await ctx.firestore().doc("users/alice/user_memory/mem-1").set({
+          userId: "alice",
+          category: "goal",
+          fact: "Preparing for JEE exams",
+          createdAt: pastDate(5000),
+          updatedAt: pastDate(5000),
+        });
+      });
+
+      const bobDb = testEnv.authenticatedContext("bob").firestore();
+      await assertFails(bobDb.doc("users/alice/user_memory/mem-1").get());
+      await assertFails(bobDb.collection("users/alice/user_memory").get());
+      await assertFails(bobDb.doc("users/alice/user_memory/mem-1").delete());
+
+      const aliceDb = testEnv.authenticatedContext("alice").firestore();
+      // Invalid category
+      await assertFails(
+        aliceDb.doc("users/alice/user_memory/mem-bad-cat").set({
+          userId: "alice",
+          category: "secret_admin",
+          fact: "Invalid category test",
+          createdAt: pastDate(),
+          updatedAt: pastDate(),
+        })
+      );
+      // Mismatched userId
+      await assertFails(
+        aliceDb.doc("users/alice/user_memory/mem-bad-uid").set({
+          userId: "bob",
+          category: "fact",
+          fact: "Spoofed owner",
+          createdAt: pastDate(),
+          updatedAt: pastDate(),
+        })
+      );
+    });
+  });
 });

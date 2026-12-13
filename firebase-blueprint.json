@@ -81,6 +81,19 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["sessionId", "role", "content", "hasError", "createdAt", "updatedAt"]
+    },
+    "UserMemoryItem": {
+      "title": "User Memory Item",
+      "description": "Persistent personal fact remembered by MAXA AI for a specific user (name, preferences, goals, facts).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "category": { "type": "string", "enum": ["name", "preference", "goal", "fact"] },
+        "fact": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "category", "fact", "createdAt", "updatedAt"]
     }
   },
   "auth": {
@@ -106,6 +119,10 @@
     "/users/{userId}/chats/{chatId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "Cloud-synced messages scoped inside a user's chat thread."
+    },
+    "/users/{userId}/user_memory/{memoryId}": {
+      "schema": { "$ref": "#/entities/UserMemoryItem" },
+      "description": "Persistent personal memory facts scoped strictly per user UID."
     }
   }
 }

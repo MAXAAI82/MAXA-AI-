@@ -167,6 +167,31 @@ service cloud.firestore {
         ]);
     }
 
+    function isValidUserMemoryBase(data, userId) {
+      return data.keys().hasOnly(['userId', 'category', 'fact', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['userId', 'category', 'fact', 'createdAt', 'updatedAt'])
+        && data.userId is string
+        && data.userId == userId
+        && data.category is string
+        && data.category in ['name', 'preference', 'goal', 'fact']
+        && data.fact is string
+        && data.fact.size() >= 1
+        && data.fact.size() <= 300
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUserMemoryCreate(data, userId) {
+      return isValidUserMemoryBase(data, userId);
+    }
+
+    function isValidUserMemoryUpdate(data, prev, userId) {
+      return isValidUserMemoryBase(data, userId)
+        && data.userId == prev.userId
+        && data.createdAt == prev.createdAt
+        && data.diff(prev).affectedKeys().hasOnly(['category', 'fact', 'updatedAt']);
+    }
+
     // -----------------------------------------------------------------------
     // Collection Rules
     // -----------------------------------------------------------------------
@@ -220,6 +245,13 @@ service cloud.firestore {
           allow update: if isOwner(userId) && isValidChatMessageUpdate(incoming(), existing(), chatId);
           allow delete: if isOwner(userId);
         }
+      }
+
+      match /user_memory/{memoryId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidUserMemoryCreate(incoming(), userId);
+        allow update: if isOwner(userId) && isValidUserMemoryUpdate(incoming(), existing(), userId);
+        allow delete: if isOwner(userId);
       }
     }
   }

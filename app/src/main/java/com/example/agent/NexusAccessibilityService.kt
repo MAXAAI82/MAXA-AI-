@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -47,12 +49,45 @@ class NexusAccessibilityService : AccessibilityService() {
 
     private var youtubePollRunnable: Runnable? = null
 
+    // Hands-free WhatsApp Auto-Send state machine
+    private enum class WhatsAppStage {
+        IDLE,
+        WAIT_DEEP_LINK_SEND,
+        OPEN_SEARCH,
+        TYPE_CONTACT_QUERY,
+        SELECT_CONTACT_ROW,
+        TYPE_AND_SEND
+    }
+
+    @Volatile
+    private var waStage: WhatsAppStage = WhatsAppStage.IDLE
+
+    @Volatile
+    private var waTargetContact: String = ""
+
+    @Volatile
+    private var waMessageText: String = ""
+
+    @Volatile
+    private var waDeadlineMs: Long = 0L
+
+    @Volatile
+    private var waLastStepAtMs: Long = 0L
+
+    private var waPollRunnable: Runnable? = null
+
     companion object {
         private const val YOUTUBE_PACKAGE = "com.google.android.youtube"
+        private const val WHATSAPP_PACKAGE = "com.whatsapp"
+        private const val WHATSAPP_BUSINESS_PACKAGE = "com.whatsapp.w4b"
         private const val YOUTUBE_WATCH_TIMEOUT_MS = 13500L
         private const val YOUTUBE_EVENT_DEBOUNCE_MS = 420L
+        private const val WHATSAPP_TIMEOUT_MS = 16500L
 
         private val DURATION_REGEX = Regex("\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b")
+
+        @Volatile
+        private var lastKnownTorchState: Boolean = false
 
         @Volatile
         var instance: NexusAccessibilityService? = null
@@ -266,6 +301,102 @@ class NexusAccessibilityService : AccessibilityService() {
                 false
             }
         }
+
+        /**
+         * Toggles the device Flashlight / Torch via [CameraManager.setTorchMode].
+         * Requires ZERO runtime CAMERA permission on Android 6.0+.
+         */
+        fun toggleFlashlight(context: Context, enable: Boolean?): Pair<Boolean, String> {
+            return try {
+                val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                    ?: return false to "Flashlight is not available on this device."
+                val cameraId = cm.cameraIdList.firstOrNull { id ->
+                    val chars = cm.getCameraCharacteristics(id)
+                    val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                    val isBack = chars.get(CameraCharacteristics.LENS_FACING) ==
+                        CameraCharacteristics.LENS_FACING_BACK
+                    hasFlash && isBack
+                } ?: cm.cameraIdList.firstOrNull { id ->
+                    cm.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                } ?: return false to "No flashlight hardware found on this device."
+
+                val targetState = enable ?: !lastKnownTorchState
+                cm.setTorchMode(cameraId, targetState)
+                lastKnownTorchState = targetState
+                val msg = if (targetState) "Flashlight turned ON" else "Flashlight turned OFF"
+                true to msg
+            } catch (_: Exception) {
+                false to "Could not toggle flashlight right now."
+            }
+        }
+
+        /**
+         * Opens Wi-Fi, Bluetooth, or main Android Settings (zero permissions needed).
+         */
+        fun openSystemSettings(context: Context, target: String): Boolean {
+            val action = when (target.trim().lowercase()) {
+                "wifi", "wi-fi" -> Settings.ACTION_WIFI_SETTINGS
+                "bluetooth", "bt" -> Settings.ACTION_BLUETOOTH_SETTINGS
+                else -> Settings.ACTION_SETTINGS
+            }
+            return try {
+                val intent = Intent(action).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        /**
+         * Opens WhatsApp for [recipient] (phone number or contact name) with [message] and
+         * arms [NexusAccessibilityService] to automatically complete typing & tapping Send.
+         */
+        fun launchWhatsAppAndAutoSend(
+            context: Context,
+            recipient: String,
+            message: String
+        ): Boolean {
+            val cleanRecipient = recipient.trim()
+            val cleanMessage = message.trim()
+            if (cleanRecipient.isEmpty() || cleanMessage.isEmpty()) return false
+
+            val pm = context.packageManager
+            val waPkg = when {
+                pm.getLaunchIntentForPackage(WHATSAPP_PACKAGE) != null -> WHATSAPP_PACKAGE
+                pm.getLaunchIntentForPackage(WHATSAPP_BUSINESS_PACKAGE) != null -> WHATSAPP_BUSINESS_PACKAGE
+                else -> return false
+            }
+
+            val strippedDigits = cleanRecipient.replace(Regex("[\\s()\\-+]"), "")
+            val isPhoneNumber = strippedDigits.length >= 7 && strippedDigits.all { it.isDigit() }
+
+            return try {
+                if (isPhoneNumber) {
+                    val encodedMsg = URLEncoder.encode(cleanMessage, "UTF-8")
+                    val uri = Uri.parse("https://api.whatsapp.com/send?phone=$strippedDigits&text=$encodedMsg")
+                    instance?.armWhatsAppDeepLinkSend(cleanRecipient, cleanMessage)
+                    val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                        setPackage(waPkg)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                    true
+                } else {
+                    instance?.armWhatsAppContactFlow(cleanRecipient, cleanMessage)
+                    val launch = pm.getLaunchIntentForPackage(waPkg)?.apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    } ?: return false
+                    context.startActivity(launch)
+                    true
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 
     override fun onServiceConnected() {
@@ -275,13 +406,27 @@ class NexusAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val activeQuery = pendingYouTubeQuery ?: return
         val now = System.currentTimeMillis()
+        val pkg = event?.packageName?.toString().orEmpty()
+
+        // 1. WhatsApp Hands-Free Auto-Send state machine
+        if (waStage != WhatsAppStage.IDLE) {
+            if (now > waDeadlineMs) {
+                cancelWhatsAppFlow()
+            } else if (pkg == WHATSAPP_PACKAGE || pkg == WHATSAPP_BUSINESS_PACKAGE) {
+                if (now - waLastStepAtMs >= 450L) {
+                    waLastStepAtMs = now
+                    processWhatsAppStep()
+                }
+            }
+        }
+
+        // 2. YouTube Auto-Play state machine
+        val activeQuery = pendingYouTubeQuery ?: return
         if (now > pendingYouTubeDeadlineMs) {
             cancelYouTubeAutoPlay()
             return
         }
-        val pkg = event?.packageName?.toString().orEmpty()
         if (pkg != YOUTUBE_PACKAGE) return
         if (now - lastYouTubeAttemptAtMs < YOUTUBE_EVENT_DEBOUNCE_MS) return
 
@@ -295,10 +440,12 @@ class NexusAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         cancelYouTubeAutoPlay()
+        cancelWhatsAppFlow()
     }
 
     override fun onDestroy() {
         cancelYouTubeAutoPlay()
+        cancelWhatsAppFlow()
         if (instance === this) {
             instance = null
         }
@@ -344,6 +491,203 @@ class NexusAccessibilityService : AccessibilityService() {
         youtubeScrollAttempts = 0
         youtubePollRunnable?.let { mainHandler.removeCallbacks(it) }
         youtubePollRunnable = null
+    }
+
+    // -------------------------------------------------------------------------
+    // WhatsApp Hands-Free Auto-Send State Machine
+    // -------------------------------------------------------------------------
+
+    fun armWhatsAppDeepLinkSend(recipient: String, message: String) {
+        cancelWhatsAppFlow()
+        waTargetContact = recipient
+        waMessageText = message
+        waStage = WhatsAppStage.WAIT_DEEP_LINK_SEND
+        waDeadlineMs = System.currentTimeMillis() + WHATSAPP_TIMEOUT_MS
+        startWhatsAppPoller(initialDelayMs = 1100L)
+    }
+
+    fun armWhatsAppContactFlow(contactName: String, message: String) {
+        cancelWhatsAppFlow()
+        waTargetContact = contactName
+        waMessageText = message
+        waStage = WhatsAppStage.OPEN_SEARCH
+        waDeadlineMs = System.currentTimeMillis() + WHATSAPP_TIMEOUT_MS
+        startWhatsAppPoller(initialDelayMs = 1100L)
+    }
+
+    private fun startWhatsAppPoller(initialDelayMs: Long) {
+        val poller = object : Runnable {
+            override fun run() {
+                if (waStage == WhatsAppStage.IDLE) return
+                val now = System.currentTimeMillis()
+                if (now > waDeadlineMs) {
+                    cancelWhatsAppFlow()
+                    return
+                }
+                waLastStepAtMs = now
+                processWhatsAppStep()
+                if (waStage != WhatsAppStage.IDLE) {
+                    mainHandler.postDelayed(this, 650L)
+                }
+            }
+        }
+        waPollRunnable = poller
+        mainHandler.postDelayed(poller, initialDelayMs)
+    }
+
+    private fun cancelWhatsAppFlow() {
+        waStage = WhatsAppStage.IDLE
+        waTargetContact = ""
+        waMessageText = ""
+        waDeadlineMs = 0L
+        waLastStepAtMs = 0L
+        waPollRunnable?.let { mainHandler.removeCallbacks(it) }
+        waPollRunnable = null
+    }
+
+    private fun processWhatsAppStep() {
+        val root = rootInActiveWindow ?: return
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg != WHATSAPP_PACKAGE && pkg != WHATSAPP_BUSINESS_PACKAGE) return
+
+        val allNodes = collectNodes(root, maxNodes = 320)
+
+        when (waStage) {
+            WhatsAppStage.WAIT_DEEP_LINK_SEND -> {
+                if (tryClickWhatsAppSendButton(allNodes)) {
+                    val who = waTargetContact
+                    cancelWhatsAppFlow()
+                    AgentStateHub.updateLastActionSummary("Sent WhatsApp message to $who")
+                }
+            }
+
+            WhatsAppStage.OPEN_SEARCH -> {
+                // If WhatsApp search box is already open, jump directly to typing
+                val searchInput = findWhatsAppSearchInput(allNodes)
+                if (searchInput != null) {
+                    waStage = WhatsAppStage.TYPE_CONTACT_QUERY
+                    processWhatsAppStep()
+                    return
+                }
+                val searchBtn = allNodes.firstOrNull { node ->
+                    val id = node.viewIdResourceName?.lowercase().orEmpty()
+                    val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+                    val text = node.text?.toString()?.trim()?.lowercase().orEmpty()
+                    id.contains("menuitem_search") ||
+                        id.contains("my_search_bar") ||
+                        id.contains("search_bar") ||
+                        desc == "search" ||
+                        text.startsWith("ask meta ai or search") ||
+                        text == "search"
+                }
+                if (searchBtn != null) {
+                    val target = findClickableAncestor(searchBtn) ?: searchBtn
+                    if (clickNodeOrGesture(target)) {
+                        waStage = WhatsAppStage.TYPE_CONTACT_QUERY
+                    }
+                }
+            }
+
+            WhatsAppStage.TYPE_CONTACT_QUERY -> {
+                val searchInput = findWhatsAppSearchInput(allNodes) ?: return
+                searchInput.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                searchInput.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                val args = Bundle().apply {
+                    putCharSequence(
+                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                        waTargetContact
+                    )
+                }
+                if (searchInput.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    waStage = WhatsAppStage.SELECT_CONTACT_ROW
+                }
+            }
+
+            WhatsAppStage.SELECT_CONTACT_ROW -> {
+                val needle = waTargetContact.trim().lowercase()
+                val screenH = resources.displayMetrics.heightPixels
+                val bestContactNode = allNodes
+                    .filter { node ->
+                        if (node.isEditable) return@filter false
+                        val bounds = Rect()
+                        node.getBoundsInScreen(bounds)
+                        if (bounds.top < (screenH * 0.14f).toInt() || bounds.top > (screenH * 0.85f).toInt()) {
+                            return@filter false
+                        }
+                        val id = node.viewIdResourceName?.lowercase().orEmpty()
+                        val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
+                        val matchesName = txt == needle || txt.startsWith(needle) || txt.contains(needle)
+                        matchesName && (id.contains("contact") || id.contains("conversations_row") || txt.length <= 45)
+                    }
+                    .sortedBy { node ->
+                        val txt = node.text?.toString()?.trim()?.lowercase().orEmpty()
+                        when {
+                            txt == needle -> 0
+                            txt.startsWith(needle) -> 1
+                            else -> 2
+                        }
+                    }
+                    .firstOrNull()
+
+                if (bestContactNode != null) {
+                    val clickable = findClickableAncestor(bestContactNode) ?: bestContactNode
+                    if (clickNodeOrGesture(clickable)) {
+                        waStage = WhatsAppStage.TYPE_AND_SEND
+                    }
+                }
+            }
+
+            WhatsAppStage.TYPE_AND_SEND -> {
+                val messageInput = allNodes.firstOrNull { node ->
+                    val id = node.viewIdResourceName?.lowercase().orEmpty()
+                    node.isEditable && (id.contains("entry") || id.contains("message") || !id.contains("search"))
+                } ?: return
+
+                val currentText = messageInput.text?.toString()?.trim().orEmpty()
+                if (!currentText.equals(waMessageText, ignoreCase = false)) {
+                    messageInput.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    messageInput.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    val args = Bundle().apply {
+                        putCharSequence(
+                            AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                            waMessageText
+                        )
+                    }
+                    messageInput.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    return
+                }
+
+                if (tryClickWhatsAppSendButton(allNodes)) {
+                    val who = waTargetContact
+                    cancelWhatsAppFlow()
+                    AgentStateHub.updateLastActionSummary("Sent WhatsApp message to $who")
+                }
+            }
+
+            WhatsAppStage.IDLE -> Unit
+        }
+    }
+
+    private fun findWhatsAppSearchInput(allNodes: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
+        return allNodes.firstOrNull { node ->
+            if (!node.isEditable) return@firstOrNull false
+            val id = node.viewIdResourceName?.lowercase().orEmpty()
+            val hint = node.hintText?.toString()?.lowercase().orEmpty()
+            id.contains("search") || hint.contains("search") || hint.contains("ask meta ai")
+        }
+    }
+
+    private fun tryClickWhatsAppSendButton(allNodes: List<AccessibilityNodeInfo>): Boolean {
+        val sendNode = allNodes.firstOrNull { node ->
+            val id = node.viewIdResourceName?.lowercase().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+            (id.endsWith(":id/send") || id.contains("/send") || desc == "send") &&
+                !id.contains("voice") &&
+                !desc.contains("voice")
+        } ?: return false
+
+        val target = findClickableAncestor(sendNode) ?: sendNode
+        return clickNodeOrGesture(target)
     }
 
     private data class VideoCandidate(

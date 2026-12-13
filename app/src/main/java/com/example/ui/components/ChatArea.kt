@@ -3,8 +3,10 @@ package com.example.ui.components
 import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -70,6 +72,7 @@ import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.RemoveRedEye
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
@@ -147,6 +150,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.agent.AgentStateHub
 import com.example.agent.NexusAccessibilityService
+import com.example.agent.ScreenCaptureManager
 import com.example.agent.VoiceAgentService
 import com.example.data.local.ChatMessageEntity
 import com.example.model.AssistantMode
@@ -208,6 +212,7 @@ fun ChatMainArea(
     onBuildExportTranscript: () -> Pair<String, String>?,
     onPostNotice: (String) -> Unit,
     onSendMessage: (String) -> Unit,
+    onAskAboutScreen: (String) -> Unit,
     onStopGenerating: () -> Unit,
     onClearChat: () -> Unit,
     modifier: Modifier = Modifier
@@ -222,7 +227,10 @@ fun ChatMainArea(
     var showJarvisDialog by remember { mutableStateOf(false) }
     var previewImage by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var pendingExportText by remember { mutableStateOf<String?>(null) }
+    var pendingScreenVisionQuestion by remember { mutableStateOf<String?>(null) }
     val isJarvisRunning by AgentStateHub.isServiceRunning.collectAsStateWithLifecycle()
+    val isScreenVisionReady by AgentStateHub.isScreenVisionReady.collectAsStateWithLifecycle()
+    val pendingOverlayScreenVision by AgentStateHub.pendingScreenVisionCapture.collectAsStateWithLifecycle()
     val accessibilityPrompt by AgentStateHub.accessibilityPrompt.collectAsStateWithLifecycle()
     var hasOverlayPermission by remember { mutableStateOf(AgentStateHub.canDrawOverlays(context)) }
 
@@ -253,6 +261,49 @@ fun ChatMainArea(
     ) { uri ->
         if (uri != null) {
             onAttachImage(uri)
+        }
+    }
+
+    // Android MediaProjection Screen Vision Consent Launcher
+    val screenVisionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        val queuedQuestion = pendingScreenVisionQuestion
+        pendingScreenVisionQuestion = null
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            VoiceAgentService.enableScreenVision(context, result.resultCode, data)
+            onPostNotice("Screen Vision active! Analyzing your screen…")
+            if (queuedQuestion != null) {
+                onAskAboutScreen(queuedQuestion)
+            }
+        } else {
+            onPostNotice("Screen Share permission was cancelled.")
+        }
+    }
+
+    fun triggerScreenVisionAsk(questionText: String) {
+        val cleanQuestion = questionText.trim()
+        if (ScreenCaptureManager.isReady) {
+            inputText = ""
+            onAskAboutScreen(cleanQuestion)
+        } else {
+            try {
+                val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                pendingScreenVisionQuestion = cleanQuestion
+                inputText = ""
+                screenVisionLauncher.launch(mgr.createScreenCaptureIntent())
+            } catch (_: Exception) {
+                onPostNotice("Screen capture is unavailable on this device.")
+            }
+        }
+    }
+
+    // If user tapped "Screen Vision" from the floating mini-orb before granting MediaProjection, prompt now
+    LaunchedEffect(pendingOverlayScreenVision) {
+        if (pendingOverlayScreenVision) {
+            AgentStateHub.consumePendingScreenVisionRequest()
+            triggerScreenVisionAsk("What is on my screen right now? Explain clearly and concisely.")
         }
     }
 
@@ -740,6 +791,7 @@ fun ChatMainArea(
                 pendingImageUri = pendingImageUri,
                 isGenerating = isGenerating,
                 hasMessages = messages.isNotEmpty(),
+                isScreenVisionReady = isScreenVisionReady,
                 isListening = isListening,
                 partialVoiceText = partialVoiceText,
                 voiceLanguage = voiceLanguage,
@@ -751,6 +803,10 @@ fun ChatMainArea(
                 },
                 onMicClick = { onMicButtonTapped() },
                 onStopListening = { stopVoiceRecognition() },
+                onScreenVisionClick = {
+                    focusManager.clearFocus()
+                    triggerScreenVisionAsk(inputText)
+                },
                 onPickImageClick = {
                     photoPickerLauncher.launch(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -1650,18 +1706,20 @@ private fun AssistantMessageBubble(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextMuted
                                 )
-                                Button(
+                                Tactile3DPillButton(
                                     onClick = {
                                         downloaded = true
                                         onDownloadImage()
                                     },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = if (downloaded) StatusEmerald else ElectricBlue
-                                    ),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                    modifier = Modifier
-                                        .height(36.dp)
-                                        .testTag("download_generated_image_button")
+                                    style = if (downloaded) {
+                                        Glass3DButtonStyle.AccentAqua
+                                    } else {
+                                        Glass3DButtonStyle.PrimaryCyan
+                                    },
+                                    cornerRadius = 16.dp,
+                                    minHeight = 38.dp,
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                    modifier = Modifier.testTag("download_generated_image_button")
                                 ) {
                                     Icon(
                                         imageVector = if (downloaded) {
@@ -1670,6 +1728,7 @@ private fun AssistantMessageBubble(
                                             Icons.Rounded.Download
                                         },
                                         contentDescription = stringResource(R.string.action_download_image),
+                                        tint = Color.White,
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(Modifier.width(6.dp))
@@ -1679,7 +1738,8 @@ private fun AssistantMessageBubble(
                                         } else {
                                             stringResource(R.string.action_download_image)
                                         },
-                                        style = MaterialTheme.typography.labelMedium
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White
                                     )
                                 }
                             }
@@ -1838,12 +1898,14 @@ private fun ChatBottomInputBar(
     pendingImageUri: Uri?,
     isGenerating: Boolean,
     hasMessages: Boolean,
+    isScreenVisionReady: Boolean,
     isListening: Boolean,
     partialVoiceText: String,
     voiceLanguage: VoiceInputLanguage,
     onSelectVoiceLanguage: (VoiceInputLanguage) -> Unit,
     onMicClick: () -> Unit,
     onStopListening: () -> Unit,
+    onScreenVisionClick: () -> Unit,
     onPickImageClick: () -> Unit,
     onRemovePendingImage: () -> Unit,
     onSend: () -> Unit,
@@ -2089,7 +2151,33 @@ private fun ChatBottomInputBar(
                         )
                     }
 
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(6.dp))
+
+                    // Tactile 3D Glossy Screen Vision ("Ask About Screen") Button
+                    Tactile3DOrbButton(
+                        onClick = onScreenVisionClick,
+                        enabled = !isGenerating,
+                        size = 44.dp,
+                        topColor = if (isScreenVisionReady) Color(0xFF123B38) else Glass3DPresets.actionTop,
+                        bottomColor = if (isScreenVisionReady) Color(0xFF0A2422) else Glass3DPresets.actionBottom,
+                        bevelHighlightColor = if (isScreenVisionReady) {
+                            StatusEmerald.copy(alpha = 0.80f)
+                        } else {
+                            CyanBright.copy(alpha = 0.42f)
+                        },
+                        glowColor = if (isScreenVisionReady) StatusEmerald else CyanBright,
+                        glowElevation = if (isScreenVisionReady) 8.dp else 5.dp,
+                        modifier = Modifier.testTag("screen_vision_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.RemoveRedEye,
+                            contentDescription = stringResource(R.string.action_screen_vision),
+                            tint = if (isScreenVisionReady) StatusEmerald else CyanBright,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    Spacer(Modifier.width(6.dp))
 
                     // Auto-expanding Input Text Box
                     Box(

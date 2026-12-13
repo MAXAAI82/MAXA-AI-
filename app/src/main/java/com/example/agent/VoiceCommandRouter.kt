@@ -12,11 +12,20 @@ sealed interface AgentAction {
     data object GoBack : AgentAction
     data object GoHome : AgentAction
     data class OpenApp(val app: String) : AgentAction
+    data class SendWhatsApp(val recipient: String, val message: String) : AgentAction
+    data class ToggleFlashlight(val enabled: Boolean?) : AgentAction
+    data class OpenSystemSettings(val target: String) : AgentAction
 }
+
+data class ExtractedMemoryFact(
+    val category: String,
+    val fact: String
+)
 
 data class ParsedAgentReply(
     val spokenText: String,
-    val actions: List<AgentAction>
+    val actions: List<AgentAction>,
+    val memories: List<ExtractedMemoryFact> = emptyList()
 )
 
 data class ActionExecutionResult(
@@ -27,29 +36,42 @@ data class ActionExecutionResult(
 )
 
 /**
- * Voice Command Router & Structured JSON Action Parser for MAXA AI Jarvis Mode.
+ * Voice Command Router, Structured Action Parser & Personal Memory Extractor for MAXA AI.
  *
- * Instructs Gemini to output compact JSON action tags alongside its warm human-like reply,
- * strips all JSON tags cleanly before TTS / UI display, and executes real Android system actions
- * via [NexusAccessibilityService] and Android Intents.
+ * Instructs Gemini to output compact JSON action tags and optional personal memory tags
+ * alongside its warm human-like reply, strips all tags cleanly before TTS / UI display,
+ * and executes real Android system actions via [NexusAccessibilityService] and Android Intents.
  */
 object VoiceCommandRouter {
 
     const val JARVIS_ACTION_DIRECTIVE =
-        "ANDROID SYSTEM AGENT CAPABILITIES (JARVIS MODE):\n" +
+        "ANDROID SYSTEM AGENT CAPABILITIES (MAXA PRO MODE):\n" +
             "You can control the user's Android phone hands-free whenever they explicitly ask you to perform a device action. " +
             "When the user asks for one of the actions below, reply warmly and naturally in their language (Hindi, Hinglish, or English) in 1-2 short sentences AND append ONE compact JSON tag at the very end wrapped inside <NEXUS_ACTION>...</NEXUS_ACTION>:\n" +
             "- Play song/video on YouTube (put ONLY the clean song/artist/video title in query, e.g. \"Sidhu Moose Wala song\" or \"Kesariya\"): <NEXUS_ACTION>{\"action\":\"PLAY_YOUTUBE\",\"query\":\"clean song or video title\"}</NEXUS_ACTION>\n" +
-            "- Open any Android app: <NEXUS_ACTION>{\"action\":\"OPEN_APP\",\"app\":\"app name\"}</NEXUS_ACTION>\n" +
+            "- Open any installed Android app by name (e.g. Instagram, WhatsApp, Chrome, Maps, Spotify): <NEXUS_ACTION>{\"action\":\"OPEN_APP\",\"app\":\"app name\"}</NEXUS_ACTION>\n" +
+            "- Send a WhatsApp message hands-free to a contact name or phone number: <NEXUS_ACTION>{\"action\":\"SEND_WHATSAPP\",\"recipient\":\"contact name or phone number\",\"message\":\"exact message text\"}</NEXUS_ACTION>\n" +
+            "- Toggle phone Flashlight / Torch ON or OFF: <NEXUS_ACTION>{\"action\":\"TOGGLE_FLASHLIGHT\",\"enabled\":true}</NEXUS_ACTION> (use false to turn off)\n" +
+            "- Open Wi-Fi Settings: <NEXUS_ACTION>{\"action\":\"OPEN_WIFI_SETTINGS\"}</NEXUS_ACTION>\n" +
+            "- Open Bluetooth Settings: <NEXUS_ACTION>{\"action\":\"OPEN_BLUETOOTH_SETTINGS\"}</NEXUS_ACTION>\n" +
             "- Tap/click a button or text on screen: <NEXUS_ACTION>{\"action\":\"CLICK_TEXT\",\"target\":\"button or text label\"}</NEXUS_ACTION>\n" +
             "- Scroll screen (down, up, left, right): <NEXUS_ACTION>{\"action\":\"SCROLL\",\"direction\":\"down\"}</NEXUS_ACTION>\n" +
             "- Type text into active search bar/input: <NEXUS_ACTION>{\"action\":\"TYPE_TEXT\",\"text\":\"text to type\",\"submit\":true}</NEXUS_ACTION>\n" +
             "- Navigate Back or Home: <NEXUS_ACTION>{\"action\":\"GO_BACK\"}</NEXUS_ACTION> or <NEXUS_ACTION>{\"action\":\"GO_HOME\"}</NEXUS_ACTION>\n" +
             "- Read/analyze the user's current screen if no screenshot was attached yet: <NEXUS_ACTION>{\"action\":\"READ_SCREEN\"}</NEXUS_ACTION>\n" +
-            "RULES: Only output <NEXUS_ACTION> when the user genuinely wants that device action executed. Never mention JSON, XML, or tags in your spoken reply. If a live screen screenshot or visible UI tree is already attached to the user's prompt, answer their question directly using what you see without emitting READ_SCREEN."
+            "\n" +
+            "PERSISTENT PERSONAL MEMORY:\n" +
+            "Whenever the user shares a lasting personal fact about themselves (their name, preferences, favorite games/music, profession/study, personal goals, or explicitly asks you to remember something), ALSO append a compact memory tag at the end:\n" +
+            "<MAXA_MEMORY>{\"category\":\"name|preference|goal|fact\",\"fact\":\"Concise personal fact (max 140 chars)\"}</MAXA_MEMORY>\n" +
+            "RULES: Only output <NEXUS_ACTION> when the user genuinely wants that device action executed. Only output <MAXA_MEMORY> for genuine lasting user facts (never for one-off commands or questions). Never mention JSON, XML, or tags in your spoken reply. If a live screen screenshot or visible UI tree is already attached to the user's prompt, answer their question directly using what you see without emitting READ_SCREEN."
 
     private val taggedActionRegex = Regex(
         "<NEXUS_ACTION>\\s*(\\{[\\s\\S]*?\\})\\s*</NEXUS_ACTION>",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val taggedMemoryRegex = Regex(
+        "<MAXA_MEMORY>\\s*(\\{[\\s\\S]*?\\})\\s*</MAXA_MEMORY>",
         RegexOption.IGNORE_CASE
     )
 
@@ -79,15 +101,26 @@ object VoiceCommandRouter {
             "screen mein kya",
             "screen me kya",
             "screen dekho",
+            "screen dekh kar",
+            "screen dekhkar",
+            "screen dekh ke",
+            "screen dekhke",
+            "screen batao",
             "screen read",
             "read my screen",
             "read the screen",
             "see my screen",
             "look at my screen",
+            "look at screen",
+            "analyze my screen",
+            "analyse my screen",
+            "ask about screen",
             "what is on my screen",
             "what's on my screen",
             "whats on my screen",
             "what is on screen",
+            "what's on screen",
+            "whats on screen",
             "yeh solve karo",
             "ye solve karo",
             "isko solve karo",
@@ -107,6 +140,128 @@ object VoiceCommandRouter {
             "translate this page"
         )
         return screenPatterns.any { lower.contains(it) }
+    }
+
+    /**
+     * Fallback detector for direct Hindi/Hinglish/English device commands in case Gemini
+     * replies conversationally without attaching a <NEXUS_ACTION> tag.
+     */
+    fun detectDirectDeviceAction(rawInput: String): AgentAction? {
+        val text = rawInput.trim()
+        val lower = text.lowercase()
+        if (lower.length < 3) return null
+
+        // 1. Flashlight / Torch ON / OFF
+        if (lower.contains("flashlight") || lower.contains("flash light") || lower.contains("torch")) {
+            return when {
+                lower.contains("off") || lower.contains("band") || lower.contains("close") || lower.contains("bujha") ->
+                    AgentAction.ToggleFlashlight(false)
+                lower.contains("on") || lower.contains("jala") || lower.contains("chalu") || lower.contains("start") || lower.contains("open") ->
+                    AgentAction.ToggleFlashlight(true)
+                else -> AgentAction.ToggleFlashlight(null)
+            }
+        }
+
+        // 2. Wi-Fi & Bluetooth Settings
+        if ((lower.contains("wifi") || lower.contains("wi-fi")) &&
+            (lower.contains("setting") || lower.contains("open") || lower.contains("khol") || lower.contains("on") || lower.contains("off"))
+        ) {
+            return AgentAction.OpenSystemSettings("wifi")
+        }
+        if (lower.contains("bluetooth") &&
+            (lower.contains("setting") || lower.contains("open") || lower.contains("khol") || lower.contains("on") || lower.contains("off"))
+        ) {
+            return AgentAction.OpenSystemSettings("bluetooth")
+        }
+
+        // 3. Hands-Free WhatsApp Message
+        detectDirectWhatsAppIntent(text)?.let { return it }
+
+        // 4. YouTube Play
+        detectDirectYouTubePlayIntent(text)?.let { return it }
+
+        // 5. Navigation & Scrolling
+        when {
+            lower == "go back" || lower == "back jao" || lower == "peeche jao" || lower == "piche jao" ->
+                return AgentAction.GoBack
+            lower == "go home" || lower == "home screen" || lower == "home screen pe jao" || lower == "home jao" ->
+                return AgentAction.GoHome
+            lower == "scroll down" || lower.contains("neeche scroll") || lower.contains("niche scroll") ->
+                return AgentAction.Scroll("down")
+            lower == "scroll up" || lower.contains("upar scroll") ->
+                return AgentAction.Scroll("up")
+        }
+
+        // 6. Direct Open App (e.g., "Instagram kholo", "WhatsApp kholo", "Chrome kholo", "open Instagram")
+        detectDirectOpenAppIntent(text)?.let { return it }
+
+        return null
+    }
+
+    private fun detectDirectWhatsAppIntent(text: String): AgentAction.SendWhatsApp? {
+        // English: "send whatsapp message to Rahul saying hello brother"
+        val engRegex = Regex(
+            "(?:send\\s+(?:a\\s+)?)?whatsapp\\s+(?:message\\s+)?to\\s+([a-zA-Z0-9+ ._'-]{2,32})\\s+(?:saying|that|message|:)\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        )
+        engRegex.find(text)?.let { m ->
+            val recipient = m.groupValues[1].trim()
+            val msg = m.groupValues[2].trim()
+            if (recipient.isNotEmpty() && msg.isNotEmpty()) {
+                return AgentAction.SendWhatsApp(recipient, msg)
+            }
+        }
+
+        // Hinglish: "WhatsApp par/pe Rahul ko 'hello' bhej do" / "Rahul ko whatsapp par hello bhej do"
+        val hinglish1 = Regex(
+            "whatsapp\\s+(?:par|pe|mein|me)\\s+([a-zA-Z0-9+ ._'-]{2,32})\\s+ko\\s+(.+?)\\s+(?:message\\s+)?(?:bhej\\s*do|bhejo|send\\s*karo|send\\s*kar\\s*do)$",
+            RegexOption.IGNORE_CASE
+        )
+        hinglish1.find(text)?.let { m ->
+            val recipient = m.groupValues[1].trim()
+            val msg = m.groupValues[2].trim().trim('"', '\'')
+            if (recipient.isNotEmpty() && msg.isNotEmpty()) {
+                return AgentAction.SendWhatsApp(recipient, msg)
+            }
+        }
+
+        val hinglish2 = Regex(
+            "^([a-zA-Z0-9+ ._'-]{2,32})\\s+ko\\s+whatsapp\\s+(?:par|pe|mein|me)?\\s*(.+?)\\s+(?:message\\s+)?(?:bhej\\s*do|bhejo|send\\s*karo|send\\s*kar\\s*do)$",
+            RegexOption.IGNORE_CASE
+        )
+        hinglish2.find(text)?.let { m ->
+            val recipient = m.groupValues[1].trim()
+            val msg = m.groupValues[2].trim().trim('"', '\'')
+            if (recipient.isNotEmpty() && msg.isNotEmpty()) {
+                return AgentAction.SendWhatsApp(recipient, msg)
+            }
+        }
+        return null
+    }
+
+    private fun detectDirectOpenAppIntent(text: String): AgentAction.OpenApp? {
+        val hinglishOpen = Regex(
+            "^([a-zA-Z0-9 ]{2,26})\\s+(?:app\\s+)?(?:kholo|khol\\s*do|open\\s*karo|open\\s*kar\\s*do|chalu\\s*karo)$",
+            RegexOption.IGNORE_CASE
+        )
+        hinglishOpen.find(text)?.groupValues?.getOrNull(1)?.trim()?.let { appName ->
+            val l = appName.lowercase()
+            if (!l.contains("wifi") && !l.contains("bluetooth") && !l.contains("screen")) {
+                return AgentAction.OpenApp(appName)
+            }
+        }
+
+        val englishOpen = Regex(
+            "^(?:please\\s+)?(?:open|launch|start)\\s+(?:the\\s+)?([a-zA-Z0-9 ]{2,26})(?:\\s+app)?$",
+            RegexOption.IGNORE_CASE
+        )
+        englishOpen.find(text)?.groupValues?.getOrNull(1)?.trim()?.let { appName ->
+            val l = appName.lowercase()
+            if (!l.contains("wifi") && !l.contains("bluetooth") && !l.contains("flashlight") && !l.contains("torch")) {
+                return AgentAction.OpenApp(appName)
+            }
+        }
+        return null
     }
 
     /**
@@ -162,12 +317,51 @@ object VoiceCommandRouter {
     }
 
     /**
-     * Parses Gemini's raw reply, extracting any structured JSON actions while producing
-     * spotless, human-ready spoken/chat text with all tags removed.
+     * Heuristic fallback extractor for explicit user memory statements (name, remember that, yaad rakhna).
+     */
+    fun detectExplicitUserMemory(rawInput: String): ExtractedMemoryFact? {
+        val text = rawInput.trim()
+        if (text.length < 5 || text.length > 260) return null
+
+        val nameRegex = Regex(
+            "(?:my\\s+name\\s+is|mera\\s+naam|call\\s+me|mujhe\\s+bulao)\\s+([a-zA-Z\\u0900-\\u097F][a-zA-Z\\u0900-\\u097F .-]{1,30}?)(?:\\s+hai\\b|[.,!?]|$)",
+            RegexOption.IGNORE_CASE
+        )
+        nameRegex.find(text)?.groupValues?.getOrNull(1)?.trim()?.let { name ->
+            if (name.length in 2..30 && !name.equals("kya", ignoreCase = true)) {
+                return ExtractedMemoryFact(category = "name", fact = "User's name is $name")
+            }
+        }
+
+        val rememberRegex = Regex(
+            "(?:remember\\s+that|please\\s+remember|yaad\\s+rakhna\\s+(?:ki\\s+)?|yaad\\s+rakho\\s+(?:ki\\s+)?)(.{5,180})",
+            RegexOption.IGNORE_CASE
+        )
+        rememberRegex.find(text)?.groupValues?.getOrNull(1)?.trim()?.let { note ->
+            val clean = note.trimEnd('.', '!', '?')
+            if (clean.length >= 5) {
+                return ExtractedMemoryFact(category = "fact", fact = clean)
+            }
+        }
+
+        return null
+    }
+
+    /**
+     * Parses Gemini's raw reply, extracting any structured JSON actions and personal memory tags
+     * while producing spotless, human-ready spoken/chat text with all tags removed.
      */
     fun parseReply(rawText: String): ParsedAgentReply {
         val actions = mutableListOf<AgentAction>()
+        val memories = mutableListOf<ExtractedMemoryFact>()
         var cleaned = rawText
+
+        // Extract and strip <MAXA_MEMORY> tags first
+        taggedMemoryRegex.findAll(cleaned).forEach { match ->
+            val jsonCandidate = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            parseSingleMemoryJson(jsonCandidate)?.let { memories.add(it) }
+        }
+        cleaned = taggedMemoryRegex.replace(cleaned, " ")
 
         fun extractMatches(regex: Regex, groupIndex: Int) {
             regex.findAll(cleaned).forEach { match ->
@@ -181,6 +375,10 @@ object VoiceCommandRouter {
         extractMatches(fencedJsonActionRegex, 1)
         extractMatches(bareJsonActionRegex, 0)
 
+        // Also strip any incomplete trailing tag during SSE streaming so raw tags never flash on screen
+        cleaned = cleaned
+            .replace(Regex("<(?:NEXUS_ACTION|MAXA_MEMORY)[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
+
         val finalText = cleaned
             .replace(Regex("[ \\t]{2,}"), " ")
             .replace(Regex("\\n{3,}"), "\n\n")
@@ -188,8 +386,26 @@ object VoiceCommandRouter {
 
         return ParsedAgentReply(
             spokenText = finalText,
-            actions = actions.distinct()
+            actions = actions.distinct(),
+            memories = memories.distinct()
         )
+    }
+
+    private fun parseSingleMemoryJson(jsonString: String): ExtractedMemoryFact? {
+        if (jsonString.isBlank()) return null
+        return try {
+            val obj = JSONObject(jsonString)
+            val fact = obj.optString("fact").trim().take(280)
+            if (fact.length < 3) return null
+            val rawCategory = obj.optString("category", "fact").trim().lowercase()
+            val category = when (rawCategory) {
+                "name", "preference", "goal", "fact" -> rawCategory
+                else -> "fact"
+            }
+            ExtractedMemoryFact(category = category, fact = fact)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun parseSingleActionJson(jsonString: String): AgentAction? {
@@ -230,6 +446,28 @@ object VoiceCommandRouter {
                     if (app.isNotEmpty()) AgentAction.OpenApp(app) else null
                 }
 
+                "SEND_WHATSAPP" -> {
+                    val recipient = obj.optString("recipient")
+                        .ifBlank { obj.optString("contact") }
+                        .ifBlank { obj.optString("to") }
+                        .trim()
+                    val message = obj.optString("message")
+                        .ifBlank { obj.optString("text") }
+                        .trim()
+                    if (recipient.isNotEmpty() && message.isNotEmpty()) {
+                        AgentAction.SendWhatsApp(recipient, message)
+                    } else null
+                }
+
+                "TOGGLE_FLASHLIGHT", "FLASHLIGHT" -> {
+                    val enabled = if (obj.has("enabled")) obj.optBoolean("enabled") else null
+                    AgentAction.ToggleFlashlight(enabled)
+                }
+
+                "OPEN_WIFI_SETTINGS", "WIFI_SETTINGS" -> AgentAction.OpenSystemSettings("wifi")
+
+                "OPEN_BLUETOOTH_SETTINGS", "BLUETOOTH_SETTINGS" -> AgentAction.OpenSystemSettings("bluetooth")
+
                 else -> null
             }
         } catch (_: Exception) {
@@ -240,10 +478,6 @@ object VoiceCommandRouter {
     /**
      * Executes a parsed [AgentAction] on the Android device using [NexusAccessibilityService]
      * and Android Intents.
-     *
-     * When [requireAccessibilityForYouTubeAutoPlay] is true and Accessibility is not enabled,
-     * returns `needsAccessibility = true` BEFORE leaving the app so MAXA AI can display the
-     * one-tap Accessibility setup prompt directly to the user.
      */
     fun executeAction(
         context: Context,
@@ -290,6 +524,55 @@ object VoiceCommandRouter {
                 val msg = if (opened) "Opened ${action.app}" else "Couldn't find app \"${action.app}\""
                 AgentStateHub.updateLastActionSummary(msg)
                 ActionExecutionResult(opened, msg)
+            }
+
+            is AgentAction.SendWhatsApp -> {
+                val isPhone = action.recipient.replace(Regex("[\\s()\\-+]"), "").let { digits ->
+                    digits.length >= 7 && digits.all { it.isDigit() }
+                }
+                if (accessibility == null && !isPhone) {
+                    val msg = "Enable MAXA AI Accessibility to search \"${action.recipient}\" and auto-send WhatsApp messages hands-free."
+                    AgentStateHub.updateLastActionSummary(msg)
+                    return ActionExecutionResult(
+                        executed = false,
+                        summary = msg,
+                        needsAccessibility = true
+                    )
+                }
+                val launched = NexusAccessibilityService.launchWhatsAppAndAutoSend(
+                    context = context,
+                    recipient = action.recipient,
+                    message = action.message
+                )
+                val msg = when {
+                    !launched -> "WhatsApp is not installed on this device."
+                    accessibility != null -> "Sending WhatsApp message to ${action.recipient}…"
+                    else -> "Opened WhatsApp for ${action.recipient} (enable Accessibility for auto-send)"
+                }
+                AgentStateHub.updateLastActionSummary(msg)
+                ActionExecutionResult(
+                    executed = launched,
+                    summary = msg,
+                    needsAccessibility = launched && accessibility == null
+                )
+            }
+
+            is AgentAction.ToggleFlashlight -> {
+                val (ok, msg) = NexusAccessibilityService.toggleFlashlight(context, action.enabled)
+                AgentStateHub.updateLastActionSummary(msg)
+                ActionExecutionResult(ok, msg)
+            }
+
+            is AgentAction.OpenSystemSettings -> {
+                val ok = NexusAccessibilityService.openSystemSettings(context, action.target)
+                val label = when (action.target.lowercase()) {
+                    "wifi" -> "Wi-Fi Settings"
+                    "bluetooth" -> "Bluetooth Settings"
+                    else -> "Android Settings"
+                }
+                val msg = if (ok) "Opened $label" else "Couldn't open $label"
+                AgentStateHub.updateLastActionSummary(msg)
+                ActionExecutionResult(ok, msg)
             }
 
             is AgentAction.ClickText -> {
