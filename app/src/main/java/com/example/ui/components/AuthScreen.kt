@@ -174,7 +174,7 @@ fun AuthWelcomeScreen(
                 ) {
                     Tactile3DPillButton(
                         onClick = onGoogleSignInClick,
-                        enabled = !isSigningIn && isFirebaseConfigured,
+                        enabled = !isSigningIn,
                         style = Glass3DButtonStyle.PearlGlass,
                         cornerRadius = 28.dp,
                         minHeight = 56.dp,

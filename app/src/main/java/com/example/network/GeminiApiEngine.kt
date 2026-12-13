@@ -55,7 +55,7 @@ class GeminiApiEngine(
         private val AUTO_FALLBACK_MODELS = listOf(
             "gemini-2.5-flash",
             "gemini-2.5-flash-lite",
-            "gemini-2.0-flash"
+            "gemini-3-flash-preview"
         )
     }
 
@@ -505,7 +505,7 @@ class GeminiApiEngine(
 
     /**
      * Tests a single Gemini API key live using the automatic model fallback chain
-     * (`gemini-2.5-flash` -> `gemini-2.5-flash-lite` -> `gemini-2.0-flash`) on 429 / 404.
+     * (`gemini-2.5-flash` -> `gemini-2.5-flash-lite` -> `gemini-3-flash-preview`) on 429 / 404.
      */
     suspend fun testApiKey(apiKey: ApiKeyEntity): KeyTestOutcome =
         withContext(Dispatchers.IO) {

@@ -51,8 +51,8 @@ object FirebaseConfig {
     const val SUBCOLLECTION_MESSAGES = "messages"
 
     /**
-     * Returns true when FirebaseApp is initialized, a valid non-placeholder
-     * Firestore database ID is present, and a Google Web Client ID is available.
+     * Returns true when FirebaseApp is initialized and a valid non-placeholder
+     * Firestore database ID is present.
      */
     fun isConfigured(context: Context): Boolean {
         return runCatching {
@@ -66,8 +66,7 @@ object FirebaseConfig {
                 return false
             }
             val dbId = getFirestoreDatabaseId(context)
-            val webClientId = getWebClientId(context)
-            !dbId.isNullOrBlank() && !webClientId.isNullOrBlank()
+            !dbId.isNullOrBlank()
         }.getOrElse { err ->
             Log.w(TAG, "Firebase is not fully configured; using local fallback.", err)
             false
@@ -79,13 +78,7 @@ object FirebaseConfig {
      */
     fun getFirestoreDatabaseId(context: Context): String? {
         return runCatching {
-            val resId = context.resources.getIdentifier(
-                "firestore_database_id",
-                "string",
-                context.packageName
-            )
-            if (resId == 0) return null
-            context.getString(resId).trim().takeIf { it.isNotEmpty() }
+            context.getString(R.string.firestore_database_id).trim().takeIf { it.isNotEmpty() }
         }.getOrNull()
     }
 
@@ -94,13 +87,7 @@ object FirebaseConfig {
      */
     fun getWebClientId(context: Context): String? {
         return runCatching {
-            val resId = context.resources.getIdentifier(
-                "default_web_client_id",
-                "string",
-                context.packageName
-            )
-            if (resId == 0) return null
-            context.getString(resId).trim().takeIf { it.isNotEmpty() }
+            context.getString(R.string.default_web_client_id).trim().takeIf { it.isNotEmpty() }
         }.getOrNull()
     }
 

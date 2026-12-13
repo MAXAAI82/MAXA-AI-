@@ -3,6 +3,7 @@ package com.example
 import android.app.Application
 import android.graphics.Color
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -211,7 +212,22 @@ fun NexusAiRoot() {
                                         // User dismissed picker cleanly; no error banner needed.
                                     }
 
+                                    is GoogleSignInOutcome.FallbackToGuest -> {
+                                        Toast.makeText(
+                                            context.applicationContext,
+                                            outcome.reason,
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                        authError = null
+                                        authState = AuthGateState.ActiveSession(AuthUserInfo.GUEST)
+                                    }
+
                                     is GoogleSignInOutcome.Error -> {
+                                        Toast.makeText(
+                                            context.applicationContext,
+                                            outcome.message,
+                                            Toast.LENGTH_LONG
+                                        ).show()
                                         authError = outcome.message
                                     }
                                 }
