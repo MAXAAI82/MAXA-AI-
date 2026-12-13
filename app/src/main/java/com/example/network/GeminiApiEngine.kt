@@ -1,0 +1,711 @@
+package com.example.network
+
+import com.example.agent.VoiceCommandRouter
+import com.example.data.local.ApiKeyEntity
+import com.example.data.local.ChatImageManager
+import com.example.data.local.ChatMessageEntity
+import com.example.data.repository.AdminRepository
+import com.example.model.ApiKeyStatus
+import com.example.model.AssistantMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+sealed class StreamResult {
+    data class Success(val fullText: String, val keyIdUsed: String) : StreamResult()
+    data object NoActiveKeys : StreamResult()
+    data class AllKeysFailed(val summary: String) : StreamResult()
+}
+
+sealed class ImageGenResult {
+    data class Success(
+        val imagePath: String,
+        val mimeType: String,
+        val caption: String,
+        val keyIdUsed: String
+    ) : ImageGenResult()
+
+    data object NoActiveKeys : ImageGenResult()
+    data class AllKeysFailed(val summary: String) : ImageGenResult()
+}
+
+data class KeyTestOutcome(
+    val keyId: String,
+    val status: ApiKeyStatus,
+    val detail: String?
+)
+
+class GeminiApiEngine(
+    private val adminRepository: AdminRepository,
+    private val imageManager: ChatImageManager
+) {
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    private var activeCall: Call? = null
+
+    fun cancelActiveStream() {
+        activeCall?.cancel()
+        activeCall = null
+    }
+
+    /**
+     * Sends multimodal conversation history (text + attached images for Vision AI)
+     * to Gemini REST SSE endpoint using Smart Round-Robin rotation across active keys
+     * with automatic silent failover on 429 / invalid keys.
+     */
+    suspend fun streamChatWithFailover(
+        history: List<ChatMessageEntity>,
+        mode: AssistantMode,
+        isVoiceMode: Boolean = false,
+        onChunk: suspend (accumulatedText: String) -> Unit
+    ): StreamResult = withContext(Dispatchers.IO) {
+        val activeKeys = adminRepository.getActiveKeys()
+        if (activeKeys.isEmpty()) {
+            return@withContext StreamResult.NoActiveKeys
+        }
+
+        val settings = adminRepository.getSettings()
+        val total = activeKeys.size
+        val startIndex = ((settings.roundRobinIndex % total) + total) % total
+
+        val orderedKeys = List(total) { offset ->
+            activeKeys[(startIndex + offset) % total]
+        }
+
+        val systemInstruction = buildString {
+            val custom = settings.customSystemPrompt
+                .trim()
+                .replace("Nexus AI", "MAXA AI", ignoreCase = true)
+            if (custom.isNotEmpty()) {
+                append(custom)
+                append("\n\n")
+            }
+            if (isVoiceMode) {
+                append(AssistantMode.LIVE_VOICE_DIRECTIVE)
+            } else {
+                append(mode.systemDirective)
+            }
+            append("\n\n")
+            append(VoiceCommandRouter.JARVIS_ACTION_DIRECTIVE)
+        }
+
+        val requestPayload = buildChatRequestJson(
+            systemInstruction = systemInstruction,
+            history = history
+        )
+
+        var lastFailureReason = "All active API keys failed to respond."
+
+        for ((attemptOffset, apiKey) in orderedKeys.withIndex()) {
+            currentCoroutineContext().ensureActive()
+
+            val encodedModel = URLEncoder.encode(settings.selectedModel, "UTF-8")
+            val encodedKey = URLEncoder.encode(apiKey.keyValue.trim(), "UTF-8")
+            val url =
+                "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:streamGenerateContent?alt=sse&key=$encodedKey"
+
+            val request = Request.Builder()
+                .url(url)
+                .post(requestPayload.toRequestBody(jsonMediaType))
+                .header("Accept", "text/event-stream")
+                .build()
+
+            val call = client.newCall(request)
+            activeCall = call
+
+            try {
+                val response = call.execute()
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errorBody = resp.body?.string().orEmpty()
+                        val (status, message) = classifyHttpError(resp.code, errorBody)
+                        adminRepository.recordKeyFailure(apiKey.id, status, message)
+                        lastFailureReason = message
+                        return@use
+                    }
+
+                    val body = resp.body ?: run {
+                        adminRepository.recordKeyFailure(
+                            apiKey.id,
+                            ApiKeyStatus.UNTESTED,
+                            "Empty response stream"
+                        )
+                        return@use
+                    }
+
+                    val accumulated = StringBuilder()
+                    val source = body.source()
+
+                    while (!source.exhausted()) {
+                        currentCoroutineContext().ensureActive()
+                        val line = source.readUtf8Line() ?: break
+                        if (line.startsWith("data:")) {
+                            val jsonStr = line.removePrefix("data:").trim()
+                            if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
+                            val delta = extractTextDelta(jsonStr)
+                            if (!delta.isNullOrEmpty()) {
+                                accumulated.append(delta)
+                                onChunk(accumulated.toString())
+                            }
+                        }
+                    }
+
+                    val finalResult = accumulated.toString()
+                    if (finalResult.isNotBlank()) {
+                        adminRepository.recordKeySuccess(apiKey.id)
+                        val nextIndex = (startIndex + attemptOffset + 1) % total
+                        adminRepository.advanceRoundRobinIndex(nextIndex)
+                        activeCall = null
+                        return@withContext StreamResult.Success(finalResult, apiKey.id)
+                    } else {
+                        adminRepository.recordKeyFailure(
+                            apiKey.id,
+                            ApiKeyStatus.UNTESTED,
+                            "Model returned an empty response"
+                        )
+                        lastFailureReason = "Model returned an empty response."
+                    }
+                }
+            } catch (ce: CancellationException) {
+                activeCall = null
+                throw ce
+            } catch (ioe: IOException) {
+                if (call.isCanceled()) {
+                    activeCall = null
+                    throw CancellationException("Generation stopped by user")
+                }
+                val msg = ioe.message ?: "Network error"
+                adminRepository.recordKeyFailure(apiKey.id, ApiKeyStatus.UNTESTED, msg)
+                lastFailureReason = "Network error: $msg"
+            } finally {
+                if (activeCall === call) {
+                    activeCall = null
+                }
+            }
+        }
+
+        StreamResult.AllKeysFailed(lastFailureReason)
+    }
+
+    /**
+     * One-shot multimodal Jarvis Voice & Live Screen Vision request with Smart Round-Robin
+     * API key rotation and automatic 429 / invalid-key failover.
+     * Used by [com.example.agent.VoiceAgentService] and live screen-vision follow-ups.
+     */
+    suspend fun generateAgentReplyWithVision(
+        userPrompt: String,
+        recentTurns: List<Pair<String, String>> = emptyList(),
+        screenJpegBase64: String? = null,
+        screenAccessibilityTree: String? = null
+    ): StreamResult = withContext(Dispatchers.IO) {
+        val activeKeys = adminRepository.getActiveKeys()
+        if (activeKeys.isEmpty()) {
+            return@withContext StreamResult.NoActiveKeys
+        }
+
+        val settings = adminRepository.getSettings()
+        val total = activeKeys.size
+        val startIndex = ((settings.roundRobinIndex % total) + total) % total
+        val orderedKeys = List(total) { offset ->
+            activeKeys[(startIndex + offset) % total]
+        }
+
+        val systemInstruction = buildString {
+            val custom = settings.customSystemPrompt
+                .trim()
+                .replace("Nexus AI", "MAXA AI", ignoreCase = true)
+            if (custom.isNotEmpty()) {
+                append(custom)
+                append("\n\n")
+            }
+            append(AssistantMode.LIVE_VOICE_DIRECTIVE)
+            append("\n\n")
+            append(VoiceCommandRouter.JARVIS_ACTION_DIRECTIVE)
+        }
+
+        val root = JSONObject().apply {
+            put(
+                "system_instruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", systemInstruction))
+                )
+            )
+            val contents = JSONArray()
+            for ((role, text) in recentTurns.takeLast(8)) {
+                if (text.isNotBlank()) {
+                    contents.put(
+                        JSONObject().apply {
+                            put("role", if (role == "user") "user" else "model")
+                            put("parts", JSONArray().put(JSONObject().put("text", text)))
+                        }
+                    )
+                }
+            }
+
+            val currentParts = JSONArray()
+            if (!screenJpegBase64.isNullOrBlank()) {
+                currentParts.put(
+                    JSONObject().put(
+                        "inline_data",
+                        JSONObject().apply {
+                            put("mime_type", "image/jpeg")
+                            put("data", screenJpegBase64)
+                        }
+                    )
+                )
+            }
+            val promptWithContext = buildString {
+                append(userPrompt.trim())
+                if (!screenAccessibilityTree.isNullOrBlank()) {
+                    append("\n\n[LIVE ANDROID SCREEN TEXT CONTEXT]\n")
+                    append(screenAccessibilityTree)
+                }
+            }
+            currentParts.put(JSONObject().put("text", promptWithContext))
+
+            contents.put(
+                JSONObject().apply {
+                    put("role", "user")
+                    put("parts", currentParts)
+                }
+            )
+            put("contents", contents)
+        }
+
+        val payload = root.toString()
+        var lastFailureReason = "All active API keys failed to respond."
+
+        for ((attemptOffset, apiKey) in orderedKeys.withIndex()) {
+            currentCoroutineContext().ensureActive()
+
+            val encodedModel = URLEncoder.encode(settings.selectedModel, "UTF-8")
+            val encodedKey = URLEncoder.encode(apiKey.keyValue.trim(), "UTF-8")
+            val url =
+                "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:generateContent?key=$encodedKey"
+
+            val request = Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+
+            try {
+                client.newCall(request).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val (status, msg) = classifyHttpError(resp.code, bodyStr)
+                        adminRepository.recordKeyFailure(apiKey.id, status, msg)
+                        lastFailureReason = msg
+                        return@use
+                    }
+                    val reply = extractTextDelta(bodyStr)?.trim().orEmpty()
+                    if (reply.isNotBlank()) {
+                        adminRepository.recordKeySuccess(apiKey.id)
+                        val nextIndex = (startIndex + attemptOffset + 1) % total
+                        adminRepository.advanceRoundRobinIndex(nextIndex)
+                        return@withContext StreamResult.Success(reply, apiKey.id)
+                    } else {
+                        adminRepository.recordKeyFailure(
+                            apiKey.id,
+                            ApiKeyStatus.UNTESTED,
+                            "Empty agent response"
+                        )
+                        lastFailureReason = "Model returned an empty response."
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ioe: IOException) {
+                val msg = ioe.message ?: "Network error"
+                adminRepository.recordKeyFailure(apiKey.id, ApiKeyStatus.UNTESTED, msg)
+                lastFailureReason = "Network error: $msg"
+            }
+        }
+
+        StreamResult.AllKeysFailed(lastFailureReason)
+    }
+
+    /**
+     * Generates an image (or edits a reference image) using gemini-nano-banana-3
+     * with Smart Round-Robin rotation and automatic 429/invalid-key failover.
+     */
+    suspend fun generateImageWithFailover(
+        prompt: String,
+        referenceImagePath: String? = null,
+        referenceMimeType: String? = null
+    ): ImageGenResult = withContext(Dispatchers.IO) {
+        val activeKeys = adminRepository.getActiveKeys()
+        if (activeKeys.isEmpty()) {
+            return@withContext ImageGenResult.NoActiveKeys
+        }
+
+        val settings = adminRepository.getSettings()
+        val total = activeKeys.size
+        val startIndex = ((settings.roundRobinIndex % total) + total) % total
+
+        val orderedKeys = List(total) { offset ->
+            activeKeys[(startIndex + offset) % total]
+        }
+
+        val requestPayload = buildImageGenRequestJson(
+            prompt = prompt,
+            referenceImagePath = referenceImagePath,
+            referenceMimeType = referenceMimeType
+        )
+
+        var lastFailureReason = "Image generation failed across all active API keys."
+
+        for ((attemptOffset, apiKey) in orderedKeys.withIndex()) {
+            currentCoroutineContext().ensureActive()
+
+            val encodedModel = URLEncoder.encode(AssistantMode.IMAGE_GENERATION_MODEL_ID, "UTF-8")
+            val encodedKey = URLEncoder.encode(apiKey.keyValue.trim(), "UTF-8")
+            val url =
+                "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:generateContent?key=$encodedKey"
+
+            val request = Request.Builder()
+                .url(url)
+                .post(requestPayload.toRequestBody(jsonMediaType))
+                .build()
+
+            val call = client.newCall(request)
+            activeCall = call
+
+            try {
+                val response = call.execute()
+                response.use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val (status, message) = classifyHttpError(resp.code, bodyStr)
+                        adminRepository.recordKeyFailure(apiKey.id, status, message)
+                        lastFailureReason = message
+                        return@use
+                    }
+
+                    val parsed = extractGeneratedImageAndText(bodyStr)
+                    if (parsed != null && parsed.base64Image != null) {
+                        val saved = imageManager.saveGeneratedBase64Image(
+                            base64Data = parsed.base64Image,
+                            mimeType = parsed.mimeType ?: "image/png"
+                        )
+                        if (saved != null) {
+                            adminRepository.recordKeySuccess(apiKey.id)
+                            val nextIndex = (startIndex + attemptOffset + 1) % total
+                            adminRepository.advanceRoundRobinIndex(nextIndex)
+                            activeCall = null
+                            return@withContext ImageGenResult.Success(
+                                imagePath = saved.filePath,
+                                mimeType = saved.mimeType,
+                                caption = parsed.captionText,
+                                keyIdUsed = apiKey.id
+                            )
+                        }
+                    }
+
+                    val fallbackMsg = parsed?.captionText?.takeIf { it.isNotBlank() }
+                        ?: "Model did not return an image for this prompt."
+                    adminRepository.recordKeyFailure(apiKey.id, ApiKeyStatus.UNTESTED, fallbackMsg)
+                    lastFailureReason = fallbackMsg
+                }
+            } catch (ce: CancellationException) {
+                activeCall = null
+                throw ce
+            } catch (ioe: IOException) {
+                if (call.isCanceled()) {
+                    activeCall = null
+                    throw CancellationException("Generation stopped by user")
+                }
+                val msg = ioe.message ?: "Network error"
+                adminRepository.recordKeyFailure(apiKey.id, ApiKeyStatus.UNTESTED, msg)
+                lastFailureReason = "Network error: $msg"
+            } finally {
+                if (activeCall === call) {
+                    activeCall = null
+                }
+            }
+        }
+
+        ImageGenResult.AllKeysFailed(lastFailureReason)
+    }
+
+    /**
+     * Tests a single Gemini API key live against the currently selected model.
+     */
+    suspend fun testApiKey(apiKey: ApiKeyEntity, modelId: String): KeyTestOutcome =
+        withContext(Dispatchers.IO) {
+            val encodedModel = URLEncoder.encode(modelId, "UTF-8")
+            val encodedKey = URLEncoder.encode(apiKey.keyValue.trim(), "UTF-8")
+            val url =
+                "https://generativelanguage.googleapis.com/v1beta/models/$encodedModel:generateContent?key=$encodedKey"
+
+            val payload = JSONObject().apply {
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("role", "user")
+                            put(
+                                "parts",
+                                JSONArray().put(JSONObject().put("text", "Reply with OK"))
+                            )
+                        }
+                    )
+                )
+                put(
+                    "generationConfig",
+                    JSONObject().put("maxOutputTokens", 8)
+                )
+            }.toString()
+
+            val request = Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+
+            try {
+                client.newCall(request).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        adminRepository.updateKeyTestStatus(apiKey.id, ApiKeyStatus.WORKING, null)
+                        KeyTestOutcome(apiKey.id, ApiKeyStatus.WORKING, "Verified live")
+                    } else {
+                        val body = resp.body?.string().orEmpty()
+                        val (status, msg) = classifyHttpError(resp.code, body)
+                        adminRepository.updateKeyTestStatus(apiKey.id, status, msg)
+                        KeyTestOutcome(apiKey.id, status, msg)
+                    }
+                }
+            } catch (e: Exception) {
+                val msg = e.message ?: "Connection failed"
+                adminRepository.updateKeyTestStatus(apiKey.id, ApiKeyStatus.UNTESTED, msg)
+                KeyTestOutcome(apiKey.id, ApiKeyStatus.UNTESTED, msg)
+            }
+        }
+
+    private fun buildChatRequestJson(
+        systemInstruction: String,
+        history: List<ChatMessageEntity>
+    ): String {
+        val root = JSONObject()
+
+        if (systemInstruction.isNotBlank()) {
+            root.put(
+                "system_instruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", systemInstruction))
+                )
+            )
+        }
+
+        val contents = JSONArray()
+        val validMessages = history
+            .filter { !it.isError && (it.content.isNotBlank() || it.imagePath != null) }
+            .takeLast(24)
+
+        // Include inline_data for up to the 3 most recent messages containing images
+        val recentImageIds = validMessages
+            .filter { it.imagePath != null }
+            .takeLast(3)
+            .map { it.id }
+            .toSet()
+
+        for (msg in validMessages) {
+            val apiRole = if (msg.role == "user") "user" else "model"
+            val parts = JSONArray()
+
+            if (msg.imagePath != null && msg.id in recentImageIds) {
+                val base64 = imageManager.readImageAsBase64(msg.imagePath)
+                if (!base64.isNullOrEmpty()) {
+                    parts.put(
+                        JSONObject().put(
+                            "inline_data",
+                            JSONObject().apply {
+                                put("mime_type", msg.imageMimeType ?: "image/jpeg")
+                                put("data", base64)
+                            }
+                        )
+                    )
+                }
+            }
+
+            if (msg.content.isNotBlank()) {
+                parts.put(JSONObject().put("text", msg.content))
+            } else if (parts.length() > 0) {
+                parts.put(JSONObject().put("text", "Analyze this image in detail."))
+            }
+
+            if (parts.length() > 0) {
+                contents.put(
+                    JSONObject().apply {
+                        put("role", apiRole)
+                        put("parts", parts)
+                    }
+                )
+            }
+        }
+        root.put("contents", contents)
+        return root.toString()
+    }
+
+    private fun buildImageGenRequestJson(
+        prompt: String,
+        referenceImagePath: String?,
+        referenceMimeType: String?
+    ): String {
+        val parts = JSONArray()
+        if (!referenceImagePath.isNullOrBlank()) {
+            val base64 = imageManager.readImageAsBase64(referenceImagePath)
+            if (!base64.isNullOrEmpty()) {
+                parts.put(
+                    JSONObject().put(
+                        "inline_data",
+                        JSONObject().apply {
+                            put("mime_type", referenceMimeType ?: "image/jpeg")
+                            put("data", base64)
+                        }
+                    )
+                )
+            }
+        }
+        parts.put(JSONObject().put("text", prompt))
+
+        return JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("role", "user")
+                        put("parts", parts)
+                    }
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().put(
+                    "responseModalities",
+                    JSONArray().put("TEXT").put("IMAGE")
+                )
+            )
+        }.toString()
+    }
+
+    private data class ParsedImageGenPayload(
+        val base64Image: String?,
+        val mimeType: String?,
+        val captionText: String
+    )
+
+    private fun extractGeneratedImageAndText(jsonStr: String): ParsedImageGenPayload? {
+        return try {
+            val root = JSONObject(jsonStr)
+            val candidates = root.optJSONArray("candidates") ?: return null
+            if (candidates.length() == 0) return null
+            val content = candidates.getJSONObject(0).optJSONObject("content") ?: return null
+            val parts = content.optJSONArray("parts") ?: return null
+
+            var foundBase64: String? = null
+            var foundMime: String? = null
+            val textBuilder = StringBuilder()
+
+            for (i in 0 until parts.length()) {
+                val part = parts.getJSONObject(i)
+                val text = part.optString("text", "")
+                if (text.isNotEmpty()) {
+                    if (textBuilder.isNotEmpty()) textBuilder.append("\n")
+                    textBuilder.append(text)
+                }
+
+                val inlineObj = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data")
+                if (inlineObj != null && foundBase64 == null) {
+                    val data = inlineObj.optString("data", "")
+                    if (data.isNotEmpty()) {
+                        foundBase64 = data
+                        foundMime = inlineObj.optString("mimeType")
+                            .ifBlank { inlineObj.optString("mime_type", "image/png") }
+                    }
+                }
+            }
+
+            ParsedImageGenPayload(
+                base64Image = foundBase64,
+                mimeType = foundMime,
+                captionText = textBuilder.toString().trim()
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractTextDelta(jsonStr: String): String? {
+        return try {
+            val obj = JSONObject(jsonStr)
+            val candidates = obj.optJSONArray("candidates") ?: return null
+            if (candidates.length() == 0) return null
+            val content = candidates.getJSONObject(0).optJSONObject("content") ?: return null
+            val parts = content.optJSONArray("parts") ?: return null
+            val sb = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val text = parts.getJSONObject(i).optString("text", "")
+                if (text.isNotEmpty()) sb.append(text)
+            }
+            sb.toString()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun classifyHttpError(httpCode: Int, errorBody: String): Pair<ApiKeyStatus, String> {
+        val parsedMessage = try {
+            JSONObject(errorBody).optJSONObject("error")?.optString("message").orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        val combined = "$httpCode $parsedMessage $errorBody".lowercase()
+
+        return when {
+            httpCode == 429 ||
+                combined.contains("resource_exhausted") ||
+                combined.contains("quota") ||
+                combined.contains("rate limit") -> {
+                ApiKeyStatus.RATE_LIMITED to (
+                    parsedMessage.ifBlank { "HTTP 429: Quota exceeded / rate limited" }
+                    )
+            }
+
+            httpCode == 401 ||
+                httpCode == 403 ||
+                combined.contains("api_key_invalid") ||
+                combined.contains("api key not valid") ||
+                combined.contains("permission_denied") -> {
+                ApiKeyStatus.INVALID to (
+                    parsedMessage.ifBlank { "HTTP $httpCode: Invalid or unauthorized API key" }
+                    )
+            }
+
+            else -> {
+                ApiKeyStatus.INVALID to (
+                    parsedMessage.ifBlank { "HTTP $httpCode error" }
+                    )
+            }
+        }
+    }
+}

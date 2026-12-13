@@ -1,0 +1,132 @@
+<resources>
+    <string name="app_name">MAXA AI</string>
+
+    <!-- Navigation & Sidebar -->
+    <string name="action_new_chat">New Chat</string>
+    <string name="action_open_sidebar">Open navigation sidebar</string>
+    <string name="action_toggle_sidebar">Toggle sidebar</string>
+    <string name="action_clear_chat">Clear Chat</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_save">Save</string>
+    <string name="action_confirm">Confirm</string>
+    <string name="section_chat_history">CHAT HISTORY</string>
+    <string name="empty_chat_history">No past chats yet.\nStart a conversation below.</string>
+
+    <!-- Chat Experience -->
+    <string name="welcome_greeting">How can I help you today?</string>
+    <string name="welcome_subtitle">Chat, code, gaming, study, vision, and image generation in one unified AI.</string>
+    <string name="input_placeholder">Ask MAXA AI anything…</string>
+    <string name="action_send">Send message</string>
+    <string name="action_stop_generating">Stop Generating</string>
+    <string name="action_copy_code">Copy Code</string>
+    <string name="action_copied">Copied!</string>
+    <string name="action_copy_message">Copy response</string>
+    <string name="ai_configuring_notice">AI service is currently being configured by the Admin. Please check back shortly.</string>
+    <string name="ai_configuring_title">Service Setup in Progress</string>
+    <string name="dialog_clear_chat_title">Clear Current Chat?</string>
+    <string name="dialog_clear_chat_message">This will erase all messages in the current conversation.</string>
+    <string name="dialog_rename_chat_title">Rename Chat</string>
+    <string name="dialog_rename_chat_hint">Conversation title</string>
+    <string name="status_thinking">Thinking…</string>
+    <string name="status_generating">Generating…</string>
+
+    <!-- Secret Admin Login & Panel -->
+    <string name="admin_login_title">Admin Authentication</string>
+    <string name="admin_login_subtitle">Enter administrator passcode to unlock API key management and AI controls.</string>
+    <string name="admin_password_label">Admin Password</string>
+    <string name="admin_password_invalid">Incorrect password. Access denied.</string>
+    <string name="admin_unlock">Unlock Panel</string>
+    <string name="admin_panel_title">MAXA AI Admin Panel</string>
+    <string name="admin_logout">Logout Admin</string>
+    <string name="admin_test_keys">Test API Keys</string>
+    <string name="admin_testing_keys">Testing…</string>
+    <string name="admin_single_key_tab">Single Key</string>
+    <string name="admin_bulk_paste_tab">Bulk Paste</string>
+    <string name="admin_add_key_hint">Paste Gemini API key (AIzaSy…)</string>
+    <string name="admin_add_key_button">Add API Key</string>
+    <string name="admin_bulk_paste_hint">Paste multiple Gemini API keys, one per line…</string>
+    <string name="admin_bulk_import_button">Import Keys</string>
+    <string name="admin_saved_keys_title">Saved API Keys</string>
+    <string name="admin_no_keys_saved">No Gemini API keys configured yet. Add one above to activate the AI assistant.</string>
+    <string name="admin_model_label">Default Gemini Model</string>
+    <string name="admin_system_prompt_label">Custom System Prompt / AI Persona</string>
+    <string name="admin_system_prompt_hint">Define the AI name, tone, personality, and global rules…</string>
+    <string name="admin_save_controls">Save AI Controls</string>
+    <string name="admin_reset_prompt">Reset Default</string>
+    <string name="admin_controls_title">AI Engine &amp; Persona Controls</string>
+    <string name="admin_rotation_info">Smart Round-Robin rotation with automatic 429 &amp; invalid-key failover is active.</string>
+
+    <!-- Image Studio & Vision Attachment -->
+    <string name="action_attach_image">Attach image</string>
+    <string name="action_remove_image">Remove attached image</string>
+    <string name="action_download_image">Download Image</string>
+    <string name="action_downloaded">Saved to Gallery</string>
+    <string name="status_generating_image">Generating image with gemini-nano-banana-3…</string>
+    <string name="attachment_vision_ready">Image attached • Ready for AI vision or creative edit</string>
+    <string name="action_close_preview">Close preview</string>
+
+    <!-- Voice Assistant & Pro UX -->
+    <string name="action_voice_input">Voice input</string>
+    <string name="action_stop_listening">Stop listening</string>
+    <string name="voice_listening_label">Listening… speak in Hindi, Hinglish, or English</string>
+    <string name="voice_permission_denied">Microphone permission is required for voice input.</string>
+    <string name="voice_unavailable">Speech recognition is not available on this device.</string>
+    <string name="action_speak_response">Listen to response</string>
+    <string name="action_stop_speaking">Stop reading aloud</string>
+    <string name="action_regenerate_response">Regenerate Response</string>
+    <string name="action_export_chat">Export Chat</string>
+    <string name="action_copy_full_chat">Copy Full Chat</string>
+    <string name="action_download_txt">Download as TXT</string>
+    <string name="notice_full_chat_copied">Full chat copied to clipboard.</string>
+    <string name="notice_chat_exported">Chat exported as TXT file.</string>
+    <string name="notice_chat_export_failed">Could not export chat file.</string>
+    <string name="live_voice_tap_hint">Tap the orb to start a live voice chat</string>
+    <string name="live_voice_state_listening">Listening…</string>
+    <string name="live_voice_state_thinking">Thinking…</string>
+    <string name="live_voice_state_speaking">Speaking…</string>
+    <string name="live_voice_tap_to_interrupt">Tap orb to interrupt</string>
+    <string name="action_end_voice_call">End Call</string>
+    <string name="action_start_live_voice">Start Live Voice</string>
+
+    <!-- Firebase Auth & Profile -->
+    <string name="auth_welcome_title">WELCOME TO MAXA AI</string>
+    <string name="auth_sign_in_google">Sign in with Google</string>
+    <string name="auth_signing_in">Signing in…</string>
+    <string name="auth_continue_guest">Continue as Guest</string>
+    <string name="profile_cloud_sync_badge">Cloud Sync Active</string>
+    <string name="profile_guest_badge">Guest Mode • Local Only</string>
+    <string name="action_logout">Logout</string>
+    <string name="action_sign_in">Sign In</string>
+    <string name="admin_cloud_sync_active">Cloud Sync Live • app_config/ai_settings</string>
+    <string name="admin_local_mode_badge">Guest Local Mode • Device Only</string>
+
+    <!-- Jarvis System Agent (Background Voice, Screen Vision & UI Automation) -->
+    <string name="accessibility_service_label">MAXA AI System Agent</string>
+    <string name="accessibility_service_description">Allows MAXA AI to read on-screen text for your voice questions and perform hands-free taps, scrolling, app navigation, and YouTube auto-play when you ask.</string>
+    <string name="jarvis_hub_title">MAXA AI System Agent</string>
+    <string name="jarvis_hub_subtitle">Background voice orb, live screen vision, and hands-free Android control.</string>
+    <string name="jarvis_action_open_hub">System Agent Controls</string>
+    <string name="jarvis_bg_voice_title">Background Voice &amp; 3D Mini-Orb</string>
+    <string name="jarvis_bg_voice_desc">Keep listening, talking, and floating a draggable 3D orb over other apps.</string>
+    <string name="jarvis_overlay_grant">Grant Overlay Permission</string>
+    <string name="jarvis_start_agent">Launch Background Agent</string>
+    <string name="jarvis_stop_agent">Stop Background Agent</string>
+    <string name="jarvis_screen_vision_title">Live Screen Vision</string>
+    <string name="jarvis_screen_vision_desc">Capture the current screen when you ask \"Meri screen par kya hai?\" or \"Yeh solve karo\".</string>
+    <string name="jarvis_enable_screen_vision">Enable Screen Share</string>
+    <string name="jarvis_screen_vision_active">Screen Vision Ready</string>
+    <string name="jarvis_accessibility_title">Hands-Free UI Control</string>
+    <string name="jarvis_accessibility_desc">Enable MAXA AI in Android Accessibility Settings for YouTube auto-play, clicking buttons, scrolling, and typing.</string>
+    <string name="jarvis_open_accessibility">Open Accessibility Settings</string>
+    <string name="jarvis_accessibility_connected">Automation Active</string>
+    <string name="jarvis_status_active">ACTIVE</string>
+    <string name="jarvis_status_inactive">SETUP NEEDED</string>
+    <string name="jarvis_notification_channel_name">MAXA AI Voice Agent</string>
+    <string name="jarvis_notification_title">MAXA AI Active</string>
+    <string name="jarvis_notification_idle">Tap floating 3D orb to speak hands-free</string>
+    <string name="jarvis_notification_listening">Listening for your command…</string>
+    <string name="jarvis_notification_thinking">Analyzing &amp; executing…</string>
+    <string name="jarvis_notification_speaking">Speaking response…</string>
+</resources>

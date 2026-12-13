@@ -1,0 +1,112 @@
+{
+  "entities": {
+    "AiSettingsConfig": {
+      "title": "AI Settings Config",
+      "description": "Live cloud admin configuration for Gemini model selection, custom system prompt, and rotating Gemini API keys.",
+      "type": "object",
+      "properties": {
+        "selectedModel": { "type": "string" },
+        "customSystemPrompt": { "type": "string" },
+        "apiKeys": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "keyValue": { "type": "string" },
+              "active": { "type": "boolean" },
+              "status": { "type": "string" },
+              "usageCount": { "type": "integer" },
+              "errorCount": { "type": "integer" },
+              "lastError": { "type": "string" },
+              "lastUsedAt": { "type": "integer" },
+              "createdAt": { "type": "integer" }
+            },
+            "required": ["id", "keyValue", "active", "status", "usageCount", "errorCount", "lastUsedAt", "createdAt"]
+          }
+        },
+        "updatedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["selectedModel", "customSystemPrompt", "apiKeys", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "AdminMember": {
+      "title": "Admin Member",
+      "description": "Private admin authorization record verified by admin passcode for publishing app_config/ai_settings.",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string" },
+        "passcode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["role", "passcode", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Signed-in user profile document.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "createdAt", "updatedAt"]
+    },
+    "ChatSession": {
+      "title": "Chat Session",
+      "description": "Cloud-synced AI conversation thread belonging to a user.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "modeId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "modeId", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "Chat Message",
+      "description": "Single message inside a cloud-synced chat session.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string" },
+        "role": { "type": "string" },
+        "content": { "type": "string" },
+        "hasError": { "type": "boolean" },
+        "imagePath": { "type": "string" },
+        "imageMimeType": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "role", "content", "hasError", "createdAt", "updatedAt"]
+    }
+  },
+  "auth": {
+    "providers": ["google.com"]
+  },
+  "firestore": {
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/AiSettingsConfig" },
+      "description": "Live cloud AI configuration document at app_config/ai_settings."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Private admin role verification records."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents."
+    },
+    "/users/{userId}/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/ChatSession" },
+      "description": "Cloud-synced chat threads scoped per user."
+    },
+    "/users/{userId}/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Cloud-synced messages scoped inside a user's chat thread."
+    }
+  }
+}

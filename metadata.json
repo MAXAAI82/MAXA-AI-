@@ -1,0 +1,6 @@
+{
+  "name": "MAXA AI",
+  "description": "MAXA AI — All-in-One 3D Glassmorphic AI Assistant & Jarvis Android System Agent with background voice mini-orb, live screen vision, automated UI control, and multi-API key rotation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

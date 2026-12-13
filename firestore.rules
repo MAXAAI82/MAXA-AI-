@@ -1,0 +1,228 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Helper Functions
+    // -----------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrapAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'prithwirajb211@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin()
+        || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(value) {
+      return value is timestamp && value <= request.time;
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidModeId(modeId) {
+      return modeId in [
+        'general',
+        'image_studio',
+        'code_debug',
+        'gaming_coach',
+        'study_helper',
+        'creative_writer'
+      ];
+    }
+
+    // -----------------------------------------------------------------------
+    // Validators
+    // -----------------------------------------------------------------------
+    function isValidAiSettingsBase(data) {
+      return data.keys().hasOnly([
+          'selectedModel', 'customSystemPrompt', 'apiKeys', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'selectedModel', 'customSystemPrompt', 'apiKeys', 'updatedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.selectedModel is string
+        && data.selectedModel.size() >= 1
+        && data.selectedModel.size() <= 100
+        && data.customSystemPrompt is string
+        && data.customSystemPrompt.size() <= 4000
+        && data.apiKeys is list
+        && data.apiKeys.size() <= 50
+        && data.updatedBy is string
+        && data.updatedBy == request.auth.uid
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAiSettingsCreate(data) {
+      return isValidAiSettingsBase(data);
+    }
+
+    function isValidAiSettingsUpdate(data, prev) {
+      return isValidAiSettingsBase(data)
+        && data.createdAt == prev.createdAt
+        && data.diff(prev).affectedKeys().hasOnly([
+          'selectedModel', 'customSystemPrompt', 'apiKeys', 'updatedBy', 'updatedAt'
+        ]);
+    }
+
+    function isValidUserProfileBase(data, userId) {
+      return data.keys().hasOnly(['userId', 'displayName', 'photoUrl', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['userId', 'displayName', 'createdAt', 'updatedAt'])
+        && data.userId is string
+        && data.userId == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && isValidOptionalString(data, 'photoUrl', 500)
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUserProfileCreate(data, userId) {
+      return isValidUserProfileBase(data, userId);
+    }
+
+    function isValidUserProfileUpdate(data, prev, userId) {
+      return isValidUserProfileBase(data, userId)
+        && data.userId == prev.userId
+        && data.createdAt == prev.createdAt
+        && data.diff(prev).affectedKeys().hasOnly(['displayName', 'photoUrl', 'updatedAt']);
+    }
+
+    function isValidChatSessionBase(data) {
+      return data.keys().hasOnly(['title', 'modeId', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['title', 'modeId', 'createdAt', 'updatedAt'])
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.modeId is string
+        && isValidModeId(data.modeId)
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidChatSessionCreate(data) {
+      return isValidChatSessionBase(data);
+    }
+
+    function isValidChatSessionUpdate(data, prev) {
+      return isValidChatSessionBase(data)
+        && data.createdAt == prev.createdAt
+        && data.diff(prev).affectedKeys().hasOnly(['title', 'modeId', 'updatedAt']);
+    }
+
+    function isValidChatMessageBase(data, chatId) {
+      return data.keys().hasOnly([
+          'sessionId', 'role', 'content', 'hasError', 'imagePath', 'imageMimeType', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll(['sessionId', 'role', 'content', 'hasError', 'createdAt', 'updatedAt'])
+        && data.sessionId is string
+        && data.sessionId == chatId
+        && data.role is string
+        && data.role in ['user', 'model']
+        && data.content is string
+        && data.content.size() <= 32000
+        && data.hasError is bool
+        && isValidOptionalString(data, 'imagePath', 500)
+        && isValidOptionalString(data, 'imageMimeType', 100)
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidChatMessageCreate(data, chatId) {
+      return isValidChatMessageBase(data, chatId);
+    }
+
+    function isValidChatMessageUpdate(data, prev, chatId) {
+      return isValidChatMessageBase(data, chatId)
+        && data.sessionId == prev.sessionId
+        && data.role == prev.role
+        && data.createdAt == prev.createdAt
+        && data.diff(prev).affectedKeys().hasOnly([
+          'content', 'hasError', 'imagePath', 'imageMimeType', 'updatedAt'
+        ]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Collection Rules
+    // -----------------------------------------------------------------------
+
+    // Live Cloud Admin Config (app_config/ai_settings)
+    match /app_config/{configId} {
+      allow get: if isSignedIn() && configId == 'ai_settings';
+      allow list: if false;
+      allow create: if isAdmin()
+        && configId == 'ai_settings'
+        && isValidAiSettingsCreate(incoming());
+      allow update: if isAdmin()
+        && configId == 'ai_settings'
+        && isValidAiSettingsUpdate(incoming(), existing());
+      allow delete: if isAdmin() && configId == 'ai_settings';
+    }
+
+    // Private admin authorization record:
+    // Signed-in admins who unlock the Secret Admin Panel with exact passcode PK2009
+    // enroll their own UID here so they can immediately publish app_config/ai_settings.
+    match /admins/{adminUid} {
+      allow get: if isOwner(adminUid) || isBootstrapAdmin();
+      allow list: if false;
+      allow create: if (isOwner(adminUid) || isBootstrapAdmin())
+        && incoming().keys().hasOnly(['role', 'passcode', 'createdAt'])
+        && incoming().keys().hasAll(['role', 'passcode', 'createdAt'])
+        && incoming().role == 'admin'
+        && incoming().passcode == 'PK2009'
+        && isValidTimestamp(incoming().createdAt);
+      allow update: if false;
+      allow delete: if isOwner(adminUid) || isBootstrapAdmin();
+    }
+
+    // User Profiles & Private Cloud Chat History
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) && isValidUserProfileCreate(incoming(), userId);
+      allow update: if isOwner(userId) && isValidUserProfileUpdate(incoming(), existing(), userId);
+      allow delete: if isOwner(userId);
+
+      match /chats/{chatId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidChatSessionCreate(incoming());
+        allow update: if isOwner(userId) && isValidChatSessionUpdate(incoming(), existing());
+        allow delete: if isOwner(userId);
+
+        match /messages/{messageId} {
+          allow get, list: if isOwner(userId);
+          allow create: if isOwner(userId) && isValidChatMessageCreate(incoming(), chatId);
+          allow update: if isOwner(userId) && isValidChatMessageUpdate(incoming(), existing(), chatId);
+          allow delete: if isOwner(userId);
+        }
+      }
+    }
+  }
+}

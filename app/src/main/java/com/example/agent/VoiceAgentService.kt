@@ -1,0 +1,679 @@
+package com.example.agent
+
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.view.Gravity
+import android.view.WindowManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.data.local.ChatImageManager
+import com.example.network.GeminiApiEngine
+import com.example.network.StreamResult
+import com.example.ui.components.OrbVoiceState
+import com.example.voice.TtsManager
+import com.example.voice.VoiceInputLanguage
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * Persistent Background Jarvis Voice & Live Screen Vision Foreground Service.
+ *
+ * Keeps Nexus AI listening, speaking, reading the screen via [ScreenCaptureManager]
+ * + [NexusAccessibilityService], and executing hands-free Android commands even when
+ * the app is minimized or the user is inside YouTube, Chrome, WhatsApp, or other apps.
+ */
+class VoiceAgentService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var ttsManager: TtsManager
+    private lateinit var geminiEngine: GeminiApiEngine
+
+    private var overlayView: FloatingOrbView? = null
+    private var overlayParams: WindowManager.LayoutParams? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+
+    private var activeVoiceState: OrbVoiceState = OrbVoiceState.IDLE
+    private var isMediaProjectionForegroundActive = false
+    private var activeRequestJob: Job? = null
+
+    // Short background conversational memory (last 8 turns)
+    private val backgroundMemory = ArrayDeque<Pair<String, String>>()
+
+    companion object {
+        private const val NOTIFICATION_CHANNEL_ID = "nexus_jarvis_voice_agent"
+        private const val NOTIFICATION_ID = 7009
+
+        const val ACTION_START = "com.example.agent.ACTION_START"
+        const val ACTION_STOP = "com.example.agent.ACTION_STOP"
+        const val ACTION_TOGGLE_LISTEN = "com.example.agent.ACTION_TOGGLE_LISTEN"
+        const val ACTION_REFRESH_OVERLAY = "com.example.agent.ACTION_REFRESH_OVERLAY"
+        const val ACTION_ENABLE_SCREEN_VISION = "com.example.agent.ACTION_ENABLE_SCREEN_VISION"
+
+        const val EXTRA_PROJECTION_RESULT_CODE = "extra_projection_result_code"
+        const val EXTRA_PROJECTION_DATA = "extra_projection_data"
+
+        fun startService(context: Context) {
+            val intent = Intent(context, VoiceAgentService::class.java).apply {
+                action = ACTION_START
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stopService(context: Context) {
+            val intent = Intent(context, VoiceAgentService::class.java).apply {
+                action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+
+        fun enableScreenVision(context: Context, resultCode: Int, data: Intent) {
+            val intent = Intent(context, VoiceAgentService::class.java).apply {
+                action = ACTION_ENABLE_SCREEN_VISION
+                putExtra(EXTRA_PROJECTION_RESULT_CODE, resultCode)
+                putExtra(EXTRA_PROJECTION_DATA, data)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        ttsManager = TtsManager(applicationContext)
+        val adminRepo = AgentStateHub.getOrCreateAdminRepository(applicationContext)
+        geminiEngine = GeminiApiEngine(adminRepo, ChatImageManager(applicationContext))
+
+        createNotificationChannel()
+        initSpeechRecognizer()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopAgentAndSelf()
+                return START_NOT_STICKY
+            }
+
+            ACTION_TOGGLE_LISTEN -> {
+                promoteToForeground(includeMediaProjection = isMediaProjectionForegroundActive)
+                AgentStateHub.setServiceRunning(true)
+                ensureOverlayAttached()
+                toggleListening()
+                return START_STICKY
+            }
+
+            ACTION_REFRESH_OVERLAY -> {
+                promoteToForeground(includeMediaProjection = isMediaProjectionForegroundActive)
+                AgentStateHub.setServiceRunning(true)
+                ensureOverlayAttached()
+                return START_STICKY
+            }
+
+            ACTION_ENABLE_SCREEN_VISION -> {
+                val resultCode = intent.getIntExtra(EXTRA_PROJECTION_RESULT_CODE, Activity.RESULT_CANCELED)
+                val projectionData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_PROJECTION_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
+                }
+
+                // Android 14+ requires starting foreground with MEDIA_PROJECTION type BEFORE getMediaProjection
+                isMediaProjectionForegroundActive = (resultCode == Activity.RESULT_OK && projectionData != null)
+                promoteToForeground(includeMediaProjection = isMediaProjectionForegroundActive)
+                AgentStateHub.setServiceRunning(true)
+                ensureOverlayAttached()
+
+                if (resultCode == Activity.RESULT_OK && projectionData != null) {
+                    val ok = ScreenCaptureManager.initializeFromConsent(applicationContext, resultCode, projectionData)
+                    if (ok) {
+                        AgentStateHub.updateLastActionSummary("Live Screen Vision is now active")
+                    }
+                }
+                return START_STICKY
+            }
+
+            else -> {
+                promoteToForeground(includeMediaProjection = isMediaProjectionForegroundActive)
+                AgentStateHub.setServiceRunning(true)
+                ensureOverlayAttached()
+                return START_STICKY
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        activeRequestJob?.cancel()
+        stopListeningInternal()
+        try {
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+        }
+        speechRecognizer = null
+        removeOverlay()
+        ttsManager.shutdown()
+        ScreenCaptureManager.release()
+        AgentStateHub.setServiceRunning(false)
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun stopAgentAndSelf() {
+        stopListeningInternal()
+        ttsManager.stop()
+        removeOverlay()
+        ScreenCaptureManager.release()
+        AgentStateHub.setServiceRunning(false)
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun promoteToForeground(includeMediaProjection: Boolean) {
+        val notification = buildNotification(activeVoiceState)
+        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var types = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && AgentStateHub.hasRecordAudioPermission(this)) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            if (includeMediaProjection) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            types
+        } else {
+            0
+        }
+
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+        } catch (_: SecurityException) {
+            // Safe fallback if a specific FGS type was denied by OEM/OS policy
+            try {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channel = NotificationChannel(
+                NOTIFICATION_CHANNEL_ID,
+                getString(R.string.jarvis_notification_channel_name),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Persistent Jarvis voice assistant & floating 3D mini-orb"
+                setShowBadge(false)
+            }
+            mgr.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(state: OrbVoiceState): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val openAppPending = PendingIntent.getActivity(
+            this,
+            101,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val toggleListenIntent = Intent(this, VoiceAgentService::class.java).apply {
+            action = ACTION_TOGGLE_LISTEN
+        }
+        val toggleListenPending = PendingIntent.getService(
+            this,
+            102,
+            toggleListenIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = Intent(this, VoiceAgentService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPending = PendingIntent.getService(
+            this,
+            103,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val statusText = when (state) {
+            OrbVoiceState.LISTENING -> getString(R.string.jarvis_notification_listening)
+            OrbVoiceState.THINKING -> getString(R.string.jarvis_notification_thinking)
+            OrbVoiceState.SPEAKING -> getString(R.string.jarvis_notification_speaking)
+            OrbVoiceState.IDLE -> getString(R.string.jarvis_notification_idle)
+        }
+
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(getString(R.string.jarvis_notification_title))
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openAppPending)
+            .addAction(
+                android.R.drawable.ic_btn_speak_now,
+                if (state == OrbVoiceState.LISTENING) "Stop Mic" else "Listen",
+                toggleListenPending
+            )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Stop",
+                stopPending
+            )
+            .build()
+    }
+
+    private fun refreshNotification() {
+        val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        mgr.notify(NOTIFICATION_ID, buildNotification(activeVoiceState))
+    }
+
+    private fun setVoiceState(newState: OrbVoiceState) {
+        activeVoiceState = newState
+        AgentStateHub.setAgentVoiceState(newState)
+        mainHandler.post {
+            overlayView?.updateVoiceState(newState)
+            refreshNotification()
+        }
+    }
+
+    private fun ensureOverlayAttached() {
+        if (overlayView != null) return
+        if (!Settings.canDrawOverlays(this)) {
+            AgentStateHub.setOverlayVisible(false)
+            return
+        }
+
+        val dm = resources.displayMetrics
+        val orbSizePx = (74 * dm.density).toInt()
+        val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            orbSizePx,
+            orbSizePx,
+            windowType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dm.widthPixels - orbSizePx - (14 * dm.density).toInt()
+            y = (dm.heightPixels * 0.44f).toInt()
+        }
+
+        val orb = FloatingOrbView(
+            context = this,
+            onSingleTap = { toggleListening() },
+            onLongPressOpenApp = { openMainApp() },
+            onDragMove = { dx, dy ->
+                val p = overlayParams ?: return@FloatingOrbView
+                val screenW = resources.displayMetrics.widthPixels
+                val screenH = resources.displayMetrics.heightPixels
+                p.x = (p.x + dx).coerceIn(0, (screenW - orbSizePx).coerceAtLeast(0))
+                p.y = (p.y + dy).coerceIn((24 * dm.density).toInt(), (screenH - orbSizePx).coerceAtLeast(0))
+                try {
+                    windowManager.updateViewLayout(overlayView, p)
+                } catch (_: Exception) {
+                }
+            }
+        )
+        orb.updateVoiceState(activeVoiceState)
+
+        try {
+            windowManager.addView(orb, params)
+            overlayView = orb
+            overlayParams = params
+            AgentStateHub.setOverlayVisible(true)
+        } catch (_: Exception) {
+            overlayView = null
+            overlayParams = null
+            AgentStateHub.setOverlayVisible(false)
+        }
+    }
+
+    private fun removeOverlay() {
+        val view = overlayView ?: return
+        try {
+            windowManager.removeView(view)
+        } catch (_: Exception) {
+        }
+        overlayView = null
+        overlayParams = null
+        AgentStateHub.setOverlayVisible(false)
+    }
+
+    private fun openMainApp() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        startActivity(intent)
+    }
+
+    private fun initSpeechRecognizer() {
+        mainHandler.post {
+            if (!SpeechRecognizer.isRecognitionAvailable(this)) return@post
+            try {
+                val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+                recognizer.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        setVoiceState(OrbVoiceState.LISTENING)
+                    }
+
+                    override fun onBeginningOfSpeech() = Unit
+
+                    override fun onRmsChanged(rmsdB: Float) {
+                        val level = ((rmsdB + 2f) / 11f).coerceIn(0f, 1f)
+                        overlayView?.updateAudioLevel(level)
+                    }
+
+                    override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+                    override fun onEndOfSpeech() {
+                        overlayView?.updateAudioLevel(0f)
+                    }
+
+                    override fun onError(error: Int) {
+                        overlayView?.updateAudioLevel(0f)
+                        if (activeVoiceState == OrbVoiceState.LISTENING) {
+                            setVoiceState(OrbVoiceState.IDLE)
+                        }
+                    }
+
+                    override fun onResults(results: Bundle?) {
+                        overlayView?.updateAudioLevel(0f)
+                        val spoken = results
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                        if (spoken.isNotEmpty()) {
+                            handleSpokenCommand(spoken)
+                        } else {
+                            setVoiceState(OrbVoiceState.IDLE)
+                        }
+                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val partial = partialResults
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()
+                            ?.trim()
+                            .orEmpty()
+                        if (partial.isNotEmpty()) {
+                            AgentStateHub.updateLastTranscript(partial)
+                        }
+                    }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) = Unit
+                })
+                speechRecognizer = recognizer
+            } catch (_: Exception) {
+                speechRecognizer = null
+            }
+        }
+    }
+
+    private fun toggleListening() {
+        when (activeVoiceState) {
+            OrbVoiceState.LISTENING -> {
+                stopListeningInternal()
+                setVoiceState(OrbVoiceState.IDLE)
+            }
+
+            OrbVoiceState.SPEAKING -> {
+                ttsManager.stop()
+                startListeningInternal()
+            }
+
+            OrbVoiceState.THINKING -> {
+                activeRequestJob?.cancel()
+                startListeningInternal()
+            }
+
+            OrbVoiceState.IDLE -> {
+                startListeningInternal()
+            }
+        }
+    }
+
+    private fun startListeningInternal() {
+        if (!AgentStateHub.hasRecordAudioPermission(this)) {
+            speakReply("Please allow microphone permission inside MAXA AI first.", autoRelisten = false)
+            return
+        }
+        mainHandler.post {
+            if (speechRecognizer == null) {
+                initSpeechRecognizer()
+            }
+            val recognizer = speechRecognizer ?: run {
+                speakReply("Speech recognition is not available on this device.", autoRelisten = false)
+                return@post
+            }
+            ttsManager.stop()
+            setVoiceState(OrbVoiceState.LISTENING)
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, VoiceInputLanguage.HINGLISH.bcp47Tag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, VoiceInputLanguage.HINGLISH.bcp47Tag)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+            }
+            try {
+                recognizer.cancel()
+                recognizer.startListening(intent)
+            } catch (_: Exception) {
+                setVoiceState(OrbVoiceState.IDLE)
+            }
+        }
+    }
+
+    private fun stopListeningInternal() {
+        mainHandler.post {
+            try {
+                speechRecognizer?.cancel()
+            } catch (_: Exception) {
+            }
+            overlayView?.updateAudioLevel(0f)
+        }
+    }
+
+    private fun handleSpokenCommand(spoken: String) {
+        AgentStateHub.updateLastTranscript(spoken)
+        setVoiceState(OrbVoiceState.THINKING)
+
+        activeRequestJob?.cancel()
+        activeRequestJob = serviceScope.launch {
+            val isScreenQuery = VoiceCommandRouter.isScreenVisionQuery(spoken)
+            var capturedFrameBase64: String? = null
+            var screenTreeText: String? = NexusAccessibilityService.instance?.extractScreenContextText()
+
+            if (isScreenQuery) {
+                if (ScreenCaptureManager.isReady) {
+                    capturedFrameBase64 = captureCleanScreenFrame()
+                }
+                if (capturedFrameBase64 == null && screenTreeText.isNullOrBlank()) {
+                    speakReply(
+                        "Please enable Screen Vision or Accessibility inside MAXA AI so I can see your screen.",
+                        autoRelisten = false
+                    )
+                    return@launch
+                }
+            }
+
+            // Refresh engine repo in case user signed in / added keys while service was running
+            val latestRepo = AgentStateHub.getOrCreateAdminRepository(applicationContext)
+            geminiEngine = GeminiApiEngine(latestRepo, ChatImageManager(applicationContext))
+
+            var result = geminiEngine.generateAgentReplyWithVision(
+                userPrompt = spoken,
+                recentTurns = backgroundMemory.toList(),
+                screenJpegBase64 = capturedFrameBase64,
+                screenAccessibilityTree = screenTreeText
+            )
+
+            when (val res = result) {
+                StreamResult.NoActiveKeys -> {
+                    speakReply(
+                        "AI service is currently being configured. Please add an active Gemini API key in the Admin Panel.",
+                        autoRelisten = false
+                    )
+                    return@launch
+                }
+
+                is StreamResult.AllKeysFailed -> {
+                    speakReply("Sorry, I couldn't connect right now. Please try again in a moment.", autoRelisten = false)
+                    return@launch
+                }
+
+                is StreamResult.Success -> {
+                    var parsed = VoiceCommandRouter.parseReply(res.fullText)
+
+                    // If Gemini requested READ_SCREEN and we hadn't attached a screenshot yet, capture now!
+                    val requestedScreenRead = parsed.actions.any { it is AgentAction.ReadScreen }
+                    if (requestedScreenRead && capturedFrameBase64 == null) {
+                        if (ScreenCaptureManager.isReady) {
+                            capturedFrameBase64 = captureCleanScreenFrame()
+                        }
+                        screenTreeText = NexusAccessibilityService.instance?.extractScreenContextText()
+                        if (capturedFrameBase64 != null || !screenTreeText.isNullOrBlank()) {
+                            val visionResult = geminiEngine.generateAgentReplyWithVision(
+                                userPrompt = spoken,
+                                recentTurns = backgroundMemory.toList(),
+                                screenJpegBase64 = capturedFrameBase64,
+                                screenAccessibilityTree = screenTreeText
+                            )
+                            if (visionResult is StreamResult.Success) {
+                                parsed = VoiceCommandRouter.parseReply(visionResult.fullText)
+                            }
+                        } else {
+                            speakReply(
+                                "I need Screen Share or Accessibility permission enabled in MAXA AI to read your screen.",
+                                autoRelisten = false
+                            )
+                            return@launch
+                        }
+                    }
+
+                    // Execute all real Android device actions returned by the Voice Command Router
+                    var launchedMediaPlayback = false
+                    var needsAccessibilityHint = false
+                    for (action in parsed.actions) {
+                        if (action is AgentAction.ReadScreen) continue
+                        val outcome = VoiceCommandRouter.executeAction(applicationContext, action)
+                        if (action is AgentAction.PlayYouTube) {
+                            launchedMediaPlayback = true
+                        }
+                        if (outcome.needsAccessibility) {
+                            needsAccessibilityHint = true
+                        }
+                    }
+
+                    val replyToSpeak = buildString {
+                        val base = parsed.spokenText.ifBlank {
+                            AgentStateHub.lastActionSummary.value.ifBlank { "Done." }
+                        }
+                        append(base)
+                        if (needsAccessibilityHint && !base.contains("Accessibility", ignoreCase = true)) {
+                            append(" Turn on MAXA AI Accessibility in Settings for full hands-free tapping.")
+                        }
+                    }
+
+                    // Keep compact conversation memory
+                    backgroundMemory.addLast("user" to spoken)
+                    backgroundMemory.addLast("model" to replyToSpeak)
+                    while (backgroundMemory.size > 8) {
+                        backgroundMemory.removeFirst()
+                    }
+
+                    AgentStateHub.updateLastSpokenReply(replyToSpeak)
+                    speakReply(replyToSpeak, autoRelisten = !launchedMediaPlayback && false)
+                }
+            }
+        }
+    }
+
+    /**
+     * Briefly hides the floating mini-orb while grabbing a single MediaProjection frame
+     * so the orb never blocks text or buttons on the user's screen.
+     */
+    private suspend fun captureCleanScreenFrame(): String? {
+        val orb = overlayView
+        if (orb != null) {
+            orb.visibility = android.view.View.INVISIBLE
+            delay(110L)
+        }
+        return try {
+            ScreenCaptureManager.captureScreenJpegBase64(applicationContext)
+        } finally {
+            if (orb != null) {
+                orb.visibility = android.view.View.VISIBLE
+            }
+        }
+    }
+
+    private fun speakReply(text: String, autoRelisten: Boolean) {
+        val clean = TtsManager.stripMarkdownForSpeech(text)
+        if (clean.isBlank()) {
+            setVoiceState(OrbVoiceState.IDLE)
+            return
+        }
+        setVoiceState(OrbVoiceState.SPEAKING)
+        ttsManager.speakForLiveVoice(
+            messageId = "jarvis_bg_${System.currentTimeMillis()}",
+            rawMarkdown = clean
+        ) {
+            if (autoRelisten && AgentStateHub.isServiceRunning.value) {
+                startListeningInternal()
+            } else {
+                setVoiceState(OrbVoiceState.IDLE)
+            }
+        }
+    }
+}
